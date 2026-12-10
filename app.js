@@ -1790,10 +1790,44 @@ function scheduleSave() {
   clearTimeout(S.autosave);
   S.autosave = setTimeout(() => { if (S.remoteRaw === null) save({ silent: true }); }, AUTOSAVE_DELAY);
 }
+const savedTime = () => (S.serverAt ? new Date(S.serverAt) : new Date()).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 async function manualSave() {
   if (S.locked) return toast("Unlock the page first", { type: "warn" });
-  if (!isDirty()) return toast("Everything is already saved");
-  if (await save({ force: S.remoteRaw !== null ? false : true })) toast("Saved", { type: "success", timeout: 1800 });
+  if (!isDirty()) {
+    // autosave already did it: still confirm, so it's clear the text is safe on the server
+    flashSaveButton();
+    return toast(`✓ Everything is saved (last saved ${savedTime()})`, { type: "success", timeout: 3000 });
+  }
+  if (await save({ force: S.remoteRaw !== null ? false : true })) {
+    toast(`✓ Saved at ${savedTime()}`, { type: "success", timeout: 3000 });
+  }
+}
+
+/* The Save button itself shows what's happening: "Saving…", then a green "✓ Saved" */
+let saveBtnTimer = null;
+function flashSaveButton() {
+  const btn = $("saveBtn");
+  clearTimeout(saveBtnTimer);
+  btn.classList.remove("saving", "failed");
+  btn.classList.add("saved");
+  btn.textContent = "✓ Saved";
+  saveBtnTimer = setTimeout(() => { btn.classList.remove("saved"); btn.textContent = "Save"; }, 2200);
+}
+function showSaveButtonState(state) {
+  const btn = $("saveBtn");
+  if (state === "saving") {
+    clearTimeout(saveBtnTimer);
+    btn.classList.remove("saved", "failed");
+    btn.classList.add("saving");
+    btn.textContent = "Saving…";
+  } else if (state === "error") {
+    clearTimeout(saveBtnTimer);
+    btn.classList.remove("saved", "saving");
+    btn.classList.add("failed");
+    btn.textContent = "Retry save";
+  } else if (state === "saved" && btn.classList.contains("saving")) {
+    flashSaveButton();
+  }
 }
 
 /* =========================================================
@@ -2638,7 +2672,7 @@ function updateCounts() {
   const lines = v ? v.split("\n").length : 0;
   $("counts").textContent = S.locked ? "" : `${v.length.toLocaleString()} chars · ${words.toLocaleString()} words · ${lines.toLocaleString()} lines`;
 }
-function setSaveState(s) { S.saveState = s; updateStatus(); }
+function setSaveState(s) { S.saveState = s; updateStatus(); showSaveButtonState(s); }
 function updateStatus() {
   let s = "saved", label = "Saved";
   if (!S.room || S.loading) { s = "saving"; label = "Loading…"; }

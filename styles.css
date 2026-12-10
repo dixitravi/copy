@@ -91,6 +91,11 @@ kbd {
 .btn.ghost { background: transparent; }
 .btn.primary { background: var(--accent); border-color: transparent; color: var(--accent-text); }
 .btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
+/* Save button feedback */
+#saveBtn { min-width: 86px; justify-content: center; transition: background .2s; }
+#saveBtn.saving { opacity: .85; cursor: progress; }
+#saveBtn.saved, #saveBtn.saved:hover { background: var(--success); color: #fff; }
+#saveBtn.failed, #saveBtn.failed:hover { background: var(--danger); color: #fff; }
 .btn.danger { background: var(--danger); border-color: transparent; color: #fff; }
 .btn.danger:hover { filter: brightness(1.08); background: var(--danger); }
 .btn.icon { width: 34px; padding: 0; justify-content: center; }
@@ -696,4 +701,19 @@ kbd {
   .history, .compare { grid-template-columns: 1fr; }
   .md { padding: 16px; }
   .lb-stage { padding: 0 8px 16px; }
+  /* Keep everything inside a phone screen (nothing pushed off the right edge).
+     minmax(0, 1fr) stops the grid column growing to fit its widest content. */
+  .app, .layout { grid-template-columns: minmax(0, 1fr); }
+  .topbar { gap: 8px; padding: 0 10px; }
+  .search-trigger { min-width: 0; padding: 0 10px; }
+  .tag { display: none; }
+  .page-title-wrap { flex-basis: 100%; }
+  .toolbar { width: 100%; justify-content: space-between; }
+  .tool-btns { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+  .tool-btns .btn { padding: 0 9px; }
+  #saveBtn { min-width: 0; padding: 0 12px; }
+}
+@media (max-width: 400px) {
+  .seg button { padding: 0 9px; }
+  .tool-btns { gap: 4px; }
 }
