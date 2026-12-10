@@ -1,416 +1,3056 @@
+"use strict";
 /* =========================================================
    CONFIG
 ========================================================= */
 const API_URL = "https://bold-bar-31d0.dixitravi.workers.dev";
+const PARAMS = new URLSearchParams(location.search);
+const MOCK = PARAMS.has("mock");                 // ?mock=1 keeps all data in this browser for safe testing
+const NS = MOCK ? "sp-mock-" : "sp-";            // localStorage prefix for drafts and UI state
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const KEY_LIMIT_BYTES = 24 * 1024 * 1024;        // Cloudflare KV stores at most 25 MB per key
+const ROOMS_KEY = "__rooms__", LAYOUT_KEY = "__layout__", META_KEY = "__meta__";
+const SIDE_PREFIXES = ["image_", "files_", "history_"];
+const HISTORY_LIMIT = 25;
+const HISTORY_MAX_BYTES = 2 * 1024 * 1024;
+const SNAPSHOT_EVERY = 10 * 60 * 1000;
+const POLL_VISIBLE = 3000, POLL_HIDDEN = 30000;
+const AUTOSAVE_DELAY = 1500;
+const LOCKS_KEY = "__locks__";                   // password locks, shared with index.html / app.js
+const LOCK_PREFIX = "ENC1:";
+const CHECK_TEXT = "shared-paste-check";
+const PAGE_MIN = 8;                              // page / folder passwords
+const RECOVERY_KEY = "__recovery__";            // master recovery password
+const MASTER_MIN = 12, MASTER_ITER = 600000;
+const QR_LIB = "https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js";
 
 /* =========================================================
-   USER
+   SMALL HELPERS
 ========================================================= */
-const CURRENT_USER =
-  localStorage.getItem("username") ||
-  `User (${navigator.platform})`;
+const $ = id => document.getElementById(id);
+const ATTR_ONLY = new Set(["form", "list", "role"]);
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "html") el.innerHTML = v;
+    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+    else if (k in el && !ATTR_ONLY.has(k) && !k.includes("-")) el[k] = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid.nodeType ? kid : String(kid));
+  }
+  return el;
+}
+const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+class UserError extends Error {}
+const errText = e => e instanceof UserError ? e.message : "Couldn't reach the server. Check your connection and try again.";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const isTyping = el => el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+const lsGet = (k, fallback = null) => { try { const v = localStorage.getItem(k); return v === null ? fallback : v; } catch { return fallback; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
+const lsDel = k => { try { localStorage.removeItem(k); } catch {} };
+
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+function timeAgo(t) {
+  const s = (Date.now() - new Date(t).getTime()) / 1000;
+  if (!isFinite(s)) return "";
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  if (s < 7 * 86400) return `${Math.round(s / 86400)} d ago`;
+  return new Date(t).toLocaleDateString();
+}
+function timeLeft(t) {
+  const s = (Date.parse(t) - Date.now()) / 1000;
+  if (s <= 0) return "now";
+  if (s < 3600) return `${Math.ceil(s / 60)} min`;
+  if (s < 86400) return `${Math.round(s / 3600)} h`;
+  return `${Math.round(s / 86400)} d`;
+}
+function bytesToB64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+const b64ToBytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+const dataUrlBytes = url => Math.round((url.length - url.indexOf(",") - 1) * 3 / 4);
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch {
+    const ta = h("textarea", { value: text, style: "position:fixed;opacity:0" });
+    document.body.append(ta); ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }
+}
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    document.head.append(h("script", { src, onload: resolve, onerror: reject }));
+  });
+}
 
 /* =========================================================
-   ELEMENTS
+   BACKEND  (same Worker and data format as index.html)
 ========================================================= */
-const body = document.body;
-const textarea = document.getElementById("pasteBox");
-const saveBtn  = document.getElementById("saveBtn");
-const copyBtn  = document.getElementById("copyBtn");
-const clearBtn = document.getElementById("clearBtn");
-const status   = document.getElementById("timestamp");
-
-const themeToggle = document.getElementById("themeToggle");
-
-const roomPills = document.getElementById("roomPills");
-const addPageBtn = document.getElementById("addPageBtn");
-
-const updateBtn  = document.getElementById("updateBtn");
-const refreshBtn = document.getElementById("refreshBtn");
-
-/* MODE */
-const textModeBtn  = document.getElementById("textModeBtn");
-const imageModeBtn = document.getElementById("imageModeBtn");
-const imageModeEl  = document.getElementById("imageMode");
-
-/* IMAGE */
-const imageInput   = document.getElementById("imageInput");
-const imageGallery = document.getElementById("imageGallery");
-
-/* MODAL */
-const roomModal     = document.getElementById("roomModal");
-const modalContent  = document.querySelector(".modal-content");
-const roomNameInput = document.getElementById("roomNameInput");
-const roomError     = document.getElementById("roomError");
-const closeModalBtn = document.getElementById("closeModalBtn");
-const cancelModal   = document.getElementById("cancelModal");
-const createRoomBtn = document.getElementById("createRoomBtn");
+function mockRead(key) { try { return JSON.parse(localStorage.getItem("sp-mock:" + key)); } catch { return null; } }
+function mockSeed() {
+  if (localStorage.getItem("sp-mock:" + ROOMS_KEY)) return;
+  const at = new Date(Date.now() - 3600e3).toISOString();
+  const put = (k, c) => localStorage.setItem("sp-mock:" + k, JSON.stringify({ content: c, updatedBy: "Demo bot", updatedAt: at }));
+  localStorage.setItem("sp-mock:" + ROOMS_KEY, JSON.stringify(["default", "Meeting notes", "Snippets", "Links"]));
+  put(LAYOUT_KEY, JSON.stringify([{ folder: "Work", items: ["Meeting notes", "Snippets"] }, "default", "Links"]));
+  put("default", "Welcome to Shared Paste 1.0 (mock mode).\n\nEverything here is stored only in this browser, so you can try every feature safely.\nRemove ?mock=1 from the address to use the real shared server.");
+  put("Meeting notes", "# Weekly sync\n\n- [x] Ship the new editor\n- [ ] Review **version history**\n- [ ] Share the QR code with the team\n\n> Decisions are final once written here.\n\n| Owner | Task |\n|---|---|\n| Ravi | Release |\n| Neha | Testing |");
+  put("Snippets", "## Handy snippets\n\n```js\n// debounce helper\nconst debounce = (fn, ms = 300) => {\n  let t;\n  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };\n};\n```\n\nInline `code` works too.");
+  put("Links", "Docs: https://developers.cloudflare.com/kv/\nMarkdown guide: [CommonMark](https://commonmark.org/help/)");
+}
+async function apiGet(key) {
+  if (MOCK) {
+    await sleep(120);
+    if (key === ROOMS_KEY) return mockRead(key) || [];
+    const d = mockRead(key);
+    return { room: key, content: d?.content || "", updatedBy: d?.updatedBy || null, updatedAt: d?.updatedAt || null };
+  }
+  const res = await fetch(`${API_URL}?room=${encodeURIComponent(key)}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`GET failed: ${res.status}`);
+  return res.json();
+}
+async function apiPost(key, payload) {
+  if (MOCK) {
+    await sleep(120);
+    if (payload.type === "rooms-update") localStorage.setItem("sp-mock:" + ROOMS_KEY, JSON.stringify(payload.rooms));
+    else if (!lsSet("sp-mock:" + key, JSON.stringify(payload))) throw new UserError("Mock storage is full (browser limit is about 5 MB).");
+    return;
+  }
+  const url = key ? `${API_URL}?room=${encodeURIComponent(key)}` : API_URL;
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  if (!res.ok) throw new Error(`POST failed: ${res.status}`);
+}
+async function getDoc(key) {
+  const d = await apiGet(key);
+  return { content: d?.content || "", by: d?.updatedBy || null, at: d?.updatedAt || null };
+}
+async function putDoc(key, content, by = userName(), at = new Date().toISOString()) {
+  await apiPost(key, { type: "content-update", content, updatedBy: by, updatedAt: at });
+  return at;
+}
+async function getRooms() {
+  const d = await apiGet(ROOMS_KEY);
+  return Array.isArray(d) ? d.filter(x => typeof x === "string") : [];
+}
+const putRooms = rooms => apiPost(null, { type: "rooms-update", rooms });
+function parseJSON(raw, fallback) {
+  if (!raw) return fallback;
+  try { return JSON.parse(raw); } catch { return fallback; }
+}
+const parseArr = raw => { const a = parseJSON(raw, []); return Array.isArray(a) ? a : []; };
+async function getJSON(key, fallback) { return parseJSON((await getDoc(key)).content, fallback); }
 
 /* =========================================================
    STATE
 ========================================================= */
-let mode = "text";
-let textRooms = ["default"];
-let imageRooms = ["default"];
-let currentRoom = "default";
-let lastServerContent = "";
-
-let pollingInterval = null;
-let autosaveTimer = null;
-
-let currentImages = [];
+const S = {
+  rooms: [], layout: [], meta: {}, treeSig: "",
+  room: null, seq: 0, mode: "text",
+  loading: true, locked: false, encrypted: false,
+  serverRaw: "", serverPlain: "", serverBy: null, serverAt: null,
+  remoteRaw: null, remotePlain: null, remoteBy: null, remoteAt: null,
+  saveState: "saved", saving: false, saveGen: 0, retryTimer: null, autosave: null,
+  recentOld: [],              // values we just replaced; ignore stale reads of them for 60 s
+  forceSnap: false, lastSnap: {},
+  online: true,
+  images: [], files: [], imagesRaw: "", filesRaw: "", filesLoaded: false, filesLoading: false, filesError: false, filesGen: 0,
+  open: new Set(parseJSON(lsGet(NS + "open-folders"), [])),
+  drag: null, expiring: new Set(), contentCache: new Map(), locks: {}, selecting: false, selected: new Set(),
+  tick: null, tickN: 0, ticking: false, treeBusy: false
+};
+const editor = $("editor");
+const userName = () => lsGet("username") || `User (${navigator.platform || "web"})`;
+const saveOpen = () => lsSet(NS + "open-folders", JSON.stringify([...S.open]));
 
 /* =========================================================
-   NOTIFICATIONS ✅ FIXED
+   TOASTS, BANNERS, MENUS, MODALS
 ========================================================= */
-function showNotification(message) {
-  if (!("Notification" in window)) return;
+function toast(msg, { type = "info", action, timeout = 3500 } = {}) {
+  const el = h("div", { class: `toast ${type}`, role: "status" }, h("span", {}, msg));
+  let timer;
+  const remove = () => { clearTimeout(timer); el.classList.remove("in"); setTimeout(() => el.remove(), 200); };
+  if (action) el.append(h("button", { class: "toast-action", onclick: () => { remove(); action.fn(); } }, action.label));
+  el.append(h("button", { class: "toast-x", "aria-label": "Dismiss", onclick: remove }, "✕"));
+  $("toasts").append(el);
+  requestAnimationFrame(() => el.classList.add("in"));
+  timer = setTimeout(remove, action ? Math.max(timeout, 7000) : timeout);
+}
 
-  if (Notification.permission === "granted") {
-    new Notification(message);
-  } else if (Notification.permission !== "denied") {
-    Notification.requestPermission().then(permission => {
-      if (permission === "granted") new Notification(message);
+const banners = new Map();
+function setBanner(key, { type = "info", text, actions = [] }) {
+  clearBanner(key);
+  const el = h("div", { class: `banner ${type}` },
+    h("div", { class: "b-text" }, text),
+    h("div", { class: "b-actions" }, actions.map(a =>
+      h("button", { class: `btn sm ${a.primary ? "primary" : ""}`, onclick: a.fn }, a.label))));
+  banners.set(key, el);
+  $("banners").append(el);
+}
+function clearBanner(key) { banners.get(key)?.remove(); banners.delete(key); }
+function clearAllBanners() { [...banners.keys()].forEach(clearBanner); }
+
+const menuEl = $("menu");
+let menuAnchor = null;
+function showMenu(anchor, items) {
+  if (menuAnchor === anchor && !menuEl.classList.contains("hidden")) return closeMenu();
+  menuEl.innerHTML = "";
+  for (const it of items) {
+    if (!it) continue;
+    if (it.sep) { menuEl.append(h("div", { class: "m-sep" })); continue; }
+    if (it.label && !it.fn) { menuEl.append(h("div", { class: "m-label" }, it.label)); continue; }
+    menuEl.append(h("button", {
+      class: it.danger ? "danger" : "", disabled: !!it.disabled, role: "menuitem",
+      onclick: () => { closeMenu(); it.fn(); }
+    }, h("span", { class: "m-ico" }, it.icon || ""), it.text));
+  }
+  menuEl.classList.remove("hidden");
+  menuAnchor = anchor;
+  const r = anchor.getBoundingClientRect();
+  const mw = menuEl.offsetWidth, mh = menuEl.offsetHeight;
+  let left = Math.min(r.right - mw, innerWidth - mw - 8);
+  if (left < 8) left = Math.min(r.left, innerWidth - mw - 8);
+  let top = r.bottom + 6;
+  if (top + mh > innerHeight - 8) top = Math.max(8, r.top - mh - 6);
+  menuEl.style.left = `${Math.max(8, left)}px`;
+  menuEl.style.top = `${top}px`;
+  menuEl.querySelector("button:not(:disabled)")?.focus();
+}
+function closeMenu() { menuEl.classList.add("hidden"); menuAnchor = null; }
+document.addEventListener("mousedown", e => {
+  if (!menuEl.classList.contains("hidden") && !menuEl.contains(e.target) && !menuAnchor?.contains(e.target)) closeMenu();
+});
+addEventListener("resize", closeMenu);
+
+const modals = [];
+function openModal({ title, body, actions = [], size = "", top = false, onClose, dismissable = true }) {
+  let closed = false;
+  const card = h("div", { class: `modal-card ${size}`, role: "dialog", "aria-modal": "true", "aria-label": title },
+    h("div", { class: "modal-head" },
+      h("h3", {}, title),
+      h("button", { class: "icon-btn plain", "aria-label": "Close", onclick: () => close() }, "✕")),
+    h("div", { class: "modal-body" }, body),
+    actions.length ? h("div", { class: "modal-foot" }, actions) : null);
+  const wrap = h("div", { class: `modal-wrap ${top ? "top" : ""}` }, card);
+  wrap.addEventListener("mousedown", e => { if (e.target === wrap && dismissable) close(); });
+  const entry = { wrap, card, close, dismissable };
+  function close(result) {
+    if (closed) return;
+    closed = true;
+    wrap.remove();
+    modals.splice(modals.indexOf(entry), 1);
+    onClose?.(result);
+  }
+  modals.push(entry);
+  $("modalRoot").append(wrap);
+  requestAnimationFrame(() => {
+    (card.querySelector("[autofocus]") || card.querySelector(".modal-body input, .modal-body select") || card.querySelector(".btn.primary"))?.focus();
+  });
+  return entry;
+}
+function shakeEl(el) { el.classList.remove("shake"); void el.offsetWidth; el.classList.add("shake"); }
+
+/* Full-page spinner with a message; nested calls are counted */
+let busyCount = 0;
+function showBusy(text = "Please wait…") {
+  busyCount++;
+  $("busyText").textContent = text;
+  $("busyDetail").textContent = "";
+  $("busy").classList.remove("hidden");
+  document.activeElement?.blur?.();
+}
+function setBusyDetail(text) { $("busyDetail").textContent = text; }
+function hideBusy() {
+  busyCount = Math.max(0, busyCount - 1);
+  if (!busyCount) $("busy").classList.add("hidden");
+}
+async function withBusy(text, fn) {
+  showBusy(text);
+  try { return await fn(); } finally { hideBusy(); }
+}
+
+/* Password box with a 👁 button that shows or hides what's typed */
+function pwWrap(input) {
+  const eye = h("button", {
+    class: "pw-eye", type: "button", title: "Show password", "aria-label": "Show password", "aria-pressed": "false",
+    onclick: () => {
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      eye.textContent = show ? "🙈" : "👁";
+      eye.title = show ? "Hide password" : "Show password";
+      eye.setAttribute("aria-label", eye.title);
+      eye.setAttribute("aria-pressed", String(show));
+      input.focus();
+    }
+  }, "👁");
+  return h("div", { class: "pw-wrap" }, input, eye);
+}
+
+function confirmDialog({ title, message, okLabel = "OK", danger = false }) {
+  return new Promise(resolve => {
+    let ok = false;
+    const m = openModal({
+      title, body: h("p", { class: "muted-p" }, message),
+      actions: [
+        h("button", { class: "btn ghost", onclick: () => m.close() }, "Cancel"),
+        h("button", { class: `btn ${danger ? "danger" : "primary"}`, autofocus: true, onclick: () => { ok = true; m.close(); } }, okLabel)
+      ],
+      onClose: () => resolve(ok)
+    });
+  });
+}
+
+/* Generic form dialog. onSubmit may throw UserError to keep the dialog open with a message. */
+function formDialog({ title, fields, okLabel = "Save", danger = false, note, noteType = "", onSubmit }) {
+  return new Promise(resolve => {
+    let result = null;
+    const inputs = {};
+    const err = h("div", { class: "field-error hidden" });
+    const okBtn = h("button", { class: `btn ${danger ? "danger" : "primary"}`, type: "submit" }, okLabel);
+    const form = h("form", { class: "form", novalidate: true },
+      note ? h("div", { class: `note ${noteType}` }, note) : null,
+      fields.map((f, i) => {
+        let input;
+        if (f.type === "select") {
+          input = h("select", { class: "input", name: f.name }, f.options.map(o =>
+            h("option", { value: o.value, selected: o.value === f.value, disabled: !!o.disabled }, o.label)));
+        } else if (f.type === "checkbox") {
+          input = h("input", { type: "checkbox", name: f.name, checked: !!f.value });
+          inputs[f.name] = input;
+          return h("div", { class: "field" }, h("label", { class: "check" }, input, h("span", {}, f.label)));
+        } else {
+          input = h("input", {
+            class: "input", name: f.name, type: f.type || "text", value: f.value ?? "",
+            placeholder: f.placeholder || "", autocomplete: "off", maxLength: f.maxLength || 200,
+            autofocus: i === 0 || f.autofocus
+          });
+        }
+        inputs[f.name] = input;
+        if (f.type === "password") input.dataset.secret = "1";   // never trimmed, even while shown as text
+        return h("div", { class: "field" },
+          f.label ? h("label", { class: "lbl" }, f.label) : null,
+          f.type === "password" ? pwWrap(input) : input,
+          f.hint ? h("div", { class: "hint" }, f.hint) : null);
+      }),
+      err,
+      h("div", { class: "modal-foot" },
+        h("button", { class: "btn ghost", type: "button", onclick: () => m.close() }, "Cancel"),
+        okBtn));
+    form.addEventListener("input", () => err.classList.add("hidden"));
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      const values = {};
+      for (const [k, el] of Object.entries(inputs)) {
+        values[k] = el.type === "checkbox" ? el.checked : el.dataset.secret ? el.value : el.value.trim();
+      }
+      okBtn.disabled = true;
+      try {
+        const r = onSubmit ? await onSubmit(values) : undefined;
+        result = r === undefined ? values : r;
+        m.close();
+      } catch (ex) {
+        err.textContent = errText(ex);
+        err.classList.remove("hidden");
+        shakeEl(m.card);
+      } finally { okBtn.disabled = false; }
+    });
+    const m = openModal({ title, body: form, onClose: () => resolve(result) });
+  });
+}
+
+/* =========================================================
+   THEME, USER, SETTINGS
+========================================================= */
+function renderTheme() {
+  $("themeBtn").textContent = document.documentElement.dataset.theme === "light" ? "🌞" : "🌙";
+}
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  lsSet("theme", next);
+  renderTheme();
+}
+function renderUser() {
+  const name = userName();
+  $("userName").textContent = name;
+  $("avatar").textContent = (name.match(/[A-Za-z0-9]/)?.[0] || "U").toUpperCase();
+}
+async function changeName(first = false) {
+  const r = await formDialog({
+    title: first ? "👋 Welcome! What's your name?" : "Your display name",
+    note: "Shown to others as “Last edited by …”. Saved on this device only.",
+    fields: [{ name: "name", label: "Display name", value: lsGet("username") || "", placeholder: "e.g. Ravi (laptop)", maxLength: 40 }],
+    okLabel: "Save",
+    onSubmit: v => { if (!v.name) throw new UserError("Enter a name"); }
+  });
+  lsSet(NS + "name-asked", "1");
+  if (r?.name) { lsSet("username", r.name); renderUser(); toast(`You'll appear as “${r.name}”`, { type: "success" }); }
+}
+async function toggleNotifications() {
+  if (lsGet(NS + "notify") === "1") { lsDel(NS + "notify"); return toast("Desktop notifications off"); }
+  if (!("Notification" in window)) return toast("This browser doesn't support notifications", { type: "error" });
+  const p = await Notification.requestPermission();
+  if (p === "granted") { lsSet(NS + "notify", "1"); toast("You'll be notified when someone edits the open page while this tab is hidden", { type: "success", timeout: 5000 }); }
+  else toast("Notifications are blocked in your browser settings", { type: "warn" });
+}
+function notify(text) {
+  if (document.hidden && lsGet(NS + "notify") === "1" && "Notification" in window && Notification.permission === "granted") {
+    try { new Notification("Shared Paste", { body: text }); } catch {}
+  }
+}
+function toggleFont() {
+  const next = document.documentElement.dataset.font === "sans" ? "mono" : "sans";
+  document.documentElement.dataset.font = next;
+  lsSet("sp-font", next);
+}
+function userMenu() {
+  const notifOn = lsGet(NS + "notify") === "1";
+  showMenu($("userBtn"), [
+    { label: `Signed in as ${userName()}` },
+    { icon: "✎", text: "Change display name", fn: () => changeName() },
+    { icon: notifOn ? "🔕" : "🔔", text: notifOn ? "Turn off desktop notifications" : "Desktop notifications", fn: toggleNotifications },
+    { icon: "Aa", text: document.documentElement.dataset.font === "sans" ? "Editor font: monospace" : "Editor font: proportional", fn: toggleFont },
+    { icon: "🌓", text: "Switch theme", fn: toggleTheme },
+    { icon: "🛡", text: "Master recovery password…", fn: () => masterDialog() },
+    { icon: "🔐", text: "Lock everything now", disabled: keyCache.size === 0, fn: lockEverything },
+    { sep: true },
+    { icon: "⌨", text: "Keyboard shortcuts", fn: openShortcuts }
+  ]);
+}
+
+/* =========================================================
+   PASSWORD LOCKS  (same format as app.js / index.html)
+   "__locks__" maps a page or folder name to { id, salt, wrap } (older locks:
+   { id, salt, check }). A page uses its own lock, otherwise the nearest locked
+   folder above it. Locked text and images are stored as "ENC1:<lockId>:<iv>:<data>".
+   Keys never leave this browser.
+========================================================= */
+const te = new TextEncoder(), td = new TextDecoder();
+const keyCache = new Map();                      // lock id -> CryptoKey, this session only
+const rawCache = new Map();                      // lock id -> raw content key (base64), when known this session
+const isEnc = raw => typeof raw === "string" && raw.startsWith(LOCK_PREFIX);
+const hasOwn = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+const lockOf = (map, name) => hasOwn(map, name) ? map[name] : null;
+const randomHex = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => b.toString(16).padStart(2, "0")).join("");
+
+async function deriveKey(password, salt, iterations = 250000) {
+  const base = await crypto.subtle.importKey("raw", te.encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function sealWith(key, text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, te.encode(text));
+  return `${bytesToB64(iv)}:${bytesToB64(new Uint8Array(data))}`;
+}
+async function openWith(key, sealed) {
+  const [iv, data] = sealed.split(":");
+  return td.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64ToBytes(iv) }, key, b64ToBytes(data)));
+}
+async function checkKey(key, check) {
+  try { return (await openWith(key, check)) === CHECK_TEXT; } catch { return false; }
+}
+const importMaster = rawB64 => crypto.subtle.importKey("raw", b64ToBytes(rawB64), "AES-GCM", false, ["encrypt", "decrypt"]);
+function rememberKey(id, key, raw) {
+  keyCache.set(id, key);
+  if (raw) rawCache.set(id, raw);
+}
+
+/* A new lock: a random content key wrapped by the password (and by the master recovery key, if set up) */
+async function createLockRecord(password) {
+  const master = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+  const raw = bytesToB64(new Uint8Array(await crypto.subtle.exportKey("raw", master)));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const record = { id: randomHex(8), salt: bytesToB64(salt), wrap: await sealWith(await deriveKey(password, salt), raw) };
+  const sealed = await sealToRecovery(raw).catch(() => null);
+  if (sealed) Object.assign(record, sealed);
+  rememberKey(record.id, master, raw);
+  return { record, raw };
+}
+/* Same content key behind a new password; stored content is not touched */
+async function rewrapLock(record, password, raw) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return { ...record, salt: bytesToB64(salt), wrap: await sealWith(await deriveKey(password, salt), raw) };
+}
+/* Returns { key, raw } for a password (raw is null for older locks); throws if wrong */
+async function openWithPassword(record, password) {
+  const key = await deriveKey(password, b64ToBytes(record.salt));
+  if (!record.wrap) {
+    if (!(await checkKey(key, record.check))) throw new Error("Wrong password");
+    return { key, raw: null };
+  }
+  const raw = await openWith(key, record.wrap);
+  return { key: await importMaster(raw), raw };
+}
+function recordById(id, ...maps) {
+  for (const m of [S.locks, ...maps]) {
+    for (const r of Object.values(m || {})) if (r && r.id === id) return r;
+  }
+  return null;
+}
+async function getLocks() {
+  const m = await getJSON(LOCKS_KEY, {});
+  return m && typeof m === "object" && !Array.isArray(m) ? m : {};
+}
+/* Re-reads the lock list and updates one record, so other people's lock changes are kept */
+async function saveLockRecord(id, makeNext) {
+  const fresh = await getLocks();
+  const n = Object.keys(fresh).find(k => fresh[k]?.id === id);
+  if (!n) throw new UserError("This lock was removed by someone else");
+  fresh[n] = await makeNext(fresh[n]);
+  await putDoc(LOCKS_KEY, JSON.stringify(fresh));
+  S.locks = fresh;
+}
+
+/* =========================================================
+   MASTER RECOVERY PASSWORD
+   "__recovery__" = { pub, priv, salt, iter }: an RSA key pair whose private half is
+   locked with the master password. Each lock stores its content key sealed with the
+   public half ("mwrap"), so any device can add it without knowing the master password,
+   and only the master password can open it. Changing the master password only
+   re-locks the private half.
+========================================================= */
+const RSA = { name: "RSA-OAEP", hash: "SHA-256" };
+const PIN_KEY = NS + "recovery-pin";
+let recoveryWarned = false;
+
+async function getRecovery() {
+  const r = await getJSON(RECOVERY_KEY, null);
+  return r && typeof r.pub === "string" && typeof r.priv === "string" && typeof r.salt === "string" ? r : null;
+}
+async function fingerprint(pubB64) {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", b64ToBytes(pubB64)));
+  return Array.from(d.slice(0, 8), b => b.toString(16).padStart(2, "0")).join("");
+}
+/* The recovery key this device trusts. A replaced key (e.g. written straight to the server)
+   is not used for new locks until someone confirms it with its master password. */
+async function trustedRecovery() {
+  const rec = await getRecovery();
+  if (!rec) return null;
+  const fp = await fingerprint(rec.pub);
+  const pin = lsGet(PIN_KEY);
+  if (!pin) { lsSet(PIN_KEY, fp); return { rec, fp }; }
+  if (pin === fp) return { rec, fp };
+  if (!recoveryWarned) {
+    recoveryWarned = true;
+    toast("The master recovery password was replaced on another device. Confirm it before new locks use it.", {
+      type: "warn", timeout: 10000, action: { label: "Confirm", fn: trustRecoveryDialog }
     });
   }
+  return null;
+}
+async function sealToRecovery(rawB64) {
+  const t = await trustedRecovery();
+  if (!t) return null;
+  const pub = await crypto.subtle.importKey("spki", b64ToBytes(t.rec.pub), RSA, false, ["encrypt"]);
+  const ct = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, pub, b64ToBytes(rawB64));
+  return { mwrap: bytesToB64(new Uint8Array(ct)), mfp: t.fp };
+}
+/* Adds (or refreshes) the master-password copy of a lock's key; best-effort, never blocks */
+async function ensureMasterWrap(record, rawB64) {
+  if (!rawB64 || !record) return;
+  try {
+    const t = await trustedRecovery();
+    if (!t || (record.mwrap && record.mfp === t.fp)) return;
+    const sealed = await sealToRecovery(rawB64);
+    if (sealed) await saveLockRecord(record.id, r => ({ ...r, ...sealed }));
+  } catch {}
+}
+async function openRecoveryPrivate(password, rec) {
+  const pkcs8 = await openWith(await deriveKey(password, b64ToBytes(rec.salt), rec.iter || MASTER_ITER), rec.priv);
+  return { pkcs8, key: await crypto.subtle.importKey("pkcs8", b64ToBytes(pkcs8), RSA, false, ["decrypt"]) };
+}
+async function createRecovery(password) {
+  const kp = await crypto.subtle.generateKey({ ...RSA, modulusLength: 3072, publicExponent: new Uint8Array([1, 0, 1]) }, true, ["encrypt", "decrypt"]);
+  const pub = bytesToB64(new Uint8Array(await crypto.subtle.exportKey("spki", kp.publicKey)));
+  const pkcs8 = bytesToB64(new Uint8Array(await crypto.subtle.exportKey("pkcs8", kp.privateKey)));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return {
+    v: 1, alg: "RSA-OAEP-3072", iter: MASTER_ITER, pub, salt: bytesToB64(salt),
+    priv: await sealWith(await deriveKey(password, salt, MASTER_ITER), pkcs8),
+    setBy: userName(), setAt: new Date().toISOString()
+  };
+}
+/* Give every lock that's open in this session a master-password copy */
+async function wrapOpenLocks() {
+  for (const [id, raw] of rawCache) {
+    const rec = recordById(id);
+    if (rec) await ensureMasterWrap(rec, raw);
+  }
 }
 
-/* =========================================================
-   THEME
-========================================================= */
-requestAnimationFrame(() => {
-  body.classList.remove("no-theme-transition");
-});
-
-const savedTheme = localStorage.getItem("theme");
-if (savedTheme === "light") {
-  body.dataset.theme = "light";
-  themeToggle.textContent = "🌞";
+async function masterDialog({ fromSetPassword = false } = {}) {
+  if (!window.crypto?.subtle) return toast("This needs the page to be opened over https:// (or localhost).", { type: "error" });
+  let existing;
+  try { existing = await getRecovery(); } catch (ex) { return toast(errText(ex), { type: "error" }); }
+  if (!existing) {
+    const v = await formDialog({
+      title: "🛡 Create a master recovery password",
+      note: `One password that can reset any forgotten page or folder password — no recovery codes to keep track of. Use something long you'll remember (${MASTER_MIN}+ characters). Anyone who knows it can open every protected item, and it can't be reset itself.`,
+      noteType: "warn",
+      fields: [
+        { name: "pw", label: "Master password", type: "password", placeholder: `At least ${MASTER_MIN} characters` },
+        { name: "pw2", label: "Repeat master password", type: "password" }
+      ],
+      okLabel: "Create master password",
+      onSubmit: async v => {
+        checkPw(v, MASTER_MIN);
+        if (await getRecovery()) throw new UserError("Someone else just set up a master password. Close this and use it instead.");
+        const rec = await withBusy("Creating the master recovery password…", () => createRecovery(v.pw));
+        await putDoc(RECOVERY_KEY, JSON.stringify(rec));
+        lsSet(PIN_KEY, await fingerprint(rec.pub));
+      }
+    });
+    if (!v) {
+      if (fromSetPassword) toast("No master password, so this password can't be reset if it's forgotten. You can add one later from your name menu.", { type: "warn", timeout: 8000 });
+      return false;
+    }
+    await wrapOpenLocks();
+    toast("Master recovery password created. Forgotten passwords can now be reset with it.", { type: "success", timeout: 6000 });
+    return true;
+  }
+  // Already set up: change it (needs the current one)
+  const v = await formDialog({
+    title: "🛡 Change master recovery password",
+    note: `Set up by ${existing.setBy || "someone"}${existing.setAt ? ` on ${new Date(existing.setAt).toLocaleDateString()}` : ""}. Changing it doesn't touch any page or folder password.`,
+    fields: [
+      { name: "cur", label: "Current master password", type: "password" },
+      { name: "pw", label: "New master password", type: "password", placeholder: `At least ${MASTER_MIN} characters` },
+      { name: "pw2", label: "Repeat new master password", type: "password" }
+    ],
+    okLabel: "Change master password",
+    onSubmit: async v => {
+      const rec = await getRecovery();
+      if (!rec) throw new UserError("The master password was removed. Close this and set it up again.");
+      let opened;
+      try { opened = await withBusy("Checking the master password…", () => openRecoveryPrivate(v.cur, rec)); } catch { throw new UserError("The current master password isn't right."); }
+      checkPw(v, MASTER_MIN);
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const next = { ...rec, iter: MASTER_ITER, salt: bytesToB64(salt), priv: await sealWith(await deriveKey(v.pw, salt, MASTER_ITER), opened.pkcs8), setBy: userName(), setAt: new Date().toISOString() };
+      await putDoc(RECOVERY_KEY, JSON.stringify(next));
+      lsSet(PIN_KEY, await fingerprint(next.pub));
+    }
+  });
+  if (v) toast("Master recovery password changed", { type: "success" });
+  return !!v;
+}
+/* After the recovery key was replaced elsewhere: trust it only if the user knows its master password */
+async function trustRecoveryDialog() {
+  const v = await formDialog({
+    title: "Confirm the master recovery password",
+    note: "The master recovery setup was replaced on another device. Enter its master password to start using it here.",
+    fields: [{ name: "m", label: "Master password", type: "password" }],
+    okLabel: "Confirm",
+    onSubmit: async v => {
+      const rec = await getRecovery();
+      if (!rec) throw new UserError("There's no master password set up any more.");
+      let opened;
+      try { opened = await withBusy("Checking the master password…", () => openRecoveryPrivate(v.m, rec)); } catch { throw new UserError("That master password isn't right."); }
+      // make sure the public half really belongs to this private half
+      const pub = await crypto.subtle.importKey("spki", b64ToBytes(rec.pub), RSA, false, ["encrypt"]);
+      const probe = crypto.getRandomValues(new Uint8Array(16));
+      const back = new Uint8Array(await crypto.subtle.decrypt({ name: "RSA-OAEP" }, opened.key, await crypto.subtle.encrypt({ name: "RSA-OAEP" }, pub, probe)));
+      if (bytesToB64(back) !== bytesToB64(probe)) throw new UserError("This master setup is damaged. Set up a new one.");
+      lsSet(PIN_KEY, await fingerprint(rec.pub));
+    }
+  });
+  if (v) { recoveryWarned = false; await wrapOpenLocks(); toast("Master recovery password confirmed", { type: "success" }); }
 }
 
-themeToggle.onclick = () => {
-  const isLight = body.dataset.theme === "light";
-  body.dataset.theme = isLight ? "" : "light";
-  themeToggle.textContent = isLight ? "🌙" : "🌞";
-  localStorage.setItem("theme", isLight ? "dark" : "light");
+/* Forgot password: unlock with the master password, then choose a new password */
+async function masterResetDialog({ name, folder, record }) {
+  let rec;
+  try { rec = await getRecovery(); } catch (ex) { toast(errText(ex), { type: "error" }); return null; }
+  if (!rec) { toast("No master recovery password is set up, so this password can't be reset.", { type: "error", timeout: 6000 }); return null; }
+  let raw = null;
+  await formDialog({
+    title: `Reset the password for “${name}”`,
+    note: `Enter the master recovery password to unlock this ${folder ? "folder" : "page"}. You'll then choose a new password for it.`,
+    fields: [{ name: "m", label: "Master recovery password", type: "password" }],
+    okLabel: "Unlock",
+    onSubmit: async v => {
+      let priv;
+      try { priv = (await withBusy("Checking the master password…", () => openRecoveryPrivate(v.m, rec))).key; } catch { throw new UserError("That master password isn't right."); }
+      try { raw = bytesToB64(new Uint8Array(await crypto.subtle.decrypt({ name: "RSA-OAEP" }, priv, b64ToBytes(record.mwrap)))); }
+      catch { throw new UserError("This lock was made with an earlier master password, so it can't be reset with this one."); }
+    }
+  });
+  if (!raw) return null;
+  rememberKey(record.id, await importMaster(raw), raw);
+  const np = await formDialog({
+    title: `New password for “${name}”`,
+    note: "It's unlocked. Choose a new password for it.",
+    fields: pwFields("New password"),
+    okLabel: "Save new password",
+    onSubmit: async v => { checkPw(v); await saveLockRecord(record.id, r => rewrapLock(r, v.pw, raw)); }
+  });
+  toast(np ? "Password reset. It's unlocked for this session." : "Unlocked for this session. The password wasn't changed.", { type: np ? "success" : "info", timeout: 5000 });
+  renderAll();
+  return { raw, recovered: true };
+}
+
+/* Which locks guard a page */
+function recordFor(room, tree = S.layout, map = S.locks) {
+  const path = locate(tree, isPage(room))?.path || [];
+  for (const n of [room, ...[...path].reverse()]) { const r = lockOf(map, n); if (r) return r; }
+  return null;
+}
+/* Every lock on the way to a page, outermost folder first; all must be open to read it */
+function chainFor(room, tree = S.layout, map = S.locks) {
+  const path = locate(tree, isPage(room))?.path || [];
+  const list = path.map(n => ({ name: n, folder: true, record: lockOf(map, n) })).filter(x => x.record);
+  const own = lockOf(map, room);
+  return own ? [...list, { name: room, folder: false, record: own }] : list;
+}
+const firstClosed = room => chainFor(room).find(x => !keyCache.has(x.record.id)) || null;
+const chainLocked = room => !!firstClosed(room);
+const folderClosed = name => { const r = lockOf(S.locks, name); return !!r && !keyCache.has(r.id); };
+const lockedAbove = path => path.some(folderClosed);
+const hiddenPage = name => lockedAbove(pathOfPage(name));
+const lockEntry = name => {
+  const record = lockOf(S.locks, name);
+  return record ? { name, folder: !S.rooms.includes(name), record } : null;
 };
 
+/* Stored content <-> plain text */
+async function encodeContent(record, text) {
+  if (!record) return text;
+  const key = keyCache.get(record.id);
+  if (!key) throw new UserError("Unlock this page first. Nothing was changed.");
+  return `${LOCK_PREFIX}${record.id}:${await sealWith(key, text)}`;
+}
+/* Plain text, or null when the lock that sealed it isn't open here (or is missing) */
+async function decodeContent(raw, ...maps) {
+  if (!isEnc(raw)) return raw;
+  const [, id, iv, data] = raw.split(":");
+  const record = recordById(id, ...maps);
+  const key = record && keyCache.get(record.id);
+  if (!key) return null;
+  try { return await openWith(key, `${iv}:${data}`); } catch { return null; }
+}
+const toPlain = (room, raw) => decodeContent(raw);
+
+/* Re-stores a page's text and images under another lock (or as plain text when `to` is null) */
+async function recodePage(room, to, ...maps) {
+  const [t, i] = await Promise.all([getDoc(room), getDoc("image_" + room)]);
+  const [text, imgs] = await Promise.all([decodeContent(t.content, ...maps), decodeContent(i.content, ...maps)]);
+  if (text === null || imgs === null) throw new Error("locked");
+  const [textOut, imgsOut] = await Promise.all([encodeContent(to, text), encodeContent(to, imgs || "[]")]);
+  await Promise.all([
+    putDoc(room, textOut),
+    putDoc("image_" + room, imgsOut),
+    // older versions were sealed with the previous lock (or were plain text), so they go
+    putDoc("history_" + room, "").catch(() => {})
+  ]);
+}
+/* Runs task(item) for every item, a few at a time; calls onDone after each one */
+async function runLimited(items, limit, task, onDone) {
+  const queue = [...items];
+  const worker = async () => { while (queue.length) { const item = queue.shift(); await task(item); onDone?.(); } };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+/* Password prompt; "Forgot password?" resets it with the master recovery password.
+   Resolves { raw, recovered? } on success or null if cancelled. */
+function passwordDialog(entry, { title, message, okLabel = "Unlock", danger = false, step } = {}) {
+  const { name, folder, record } = entry;
+  return new Promise(resolve => {
+    let settled = false, switching = false;
+    const finish = v => { if (!settled) { settled = true; resolve(v); } };
+    const pw = h("input", { class: "input", type: "password", autocomplete: "off", autofocus: true, placeholder: "Password", "aria-label": "Password" });
+    const err = h("div", { class: "field-error hidden" });
+    const okBtn = h("button", { class: `btn ${danger ? "danger" : "primary"}`, type: "submit" }, okLabel);
+    const canReset = !!(record.wrap && record.mwrap);
+    const forgot = canReset
+      ? h("button", { class: "link-btn", type: "button", onclick: async () => { switching = true; m.close(); finish(await masterResetDialog(entry)); } }, "Forgot password?")
+      : h("span", { class: "hint", style: "font-size:12px;color:var(--muted)", title: record.wrap
+          ? "Reset is added automatically the next time it's unlocked with its password, once a master recovery password is set up."
+          : "Locks made by an older version can't be reset. After unlocking, use Change password once to enable it." },
+          "Can't be reset yet ⓘ");
+    const form = h("form", { class: "form" },
+      step ? h("div", { class: "hint", style: "margin:-4px 0 8px" }, step) : null,
+      h("p", { class: "muted-p", style: "margin-bottom:12px" }, message || `Enter the password for ${folder ? "folder" : "page"} “${name}”.`),
+      h("div", { class: "field" }, pwWrap(pw)), err,
+      h("div", { class: "modal-foot", style: "justify-content:space-between;align-items:center" },
+        forgot,
+        h("span", { style: "display:flex;gap:8px" },
+          h("button", { class: "btn ghost", type: "button", onclick: () => m.close() }, "Cancel"), okBtn)));
+    pw.addEventListener("input", () => err.classList.add("hidden"));
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      if (!pw.value) return;
+      okBtn.disabled = true;
+      try {
+        const res = await openWithPassword(record, pw.value);
+        rememberKey(record.id, res.key, res.raw);
+        ensureMasterWrap(record, res.raw);         // quietly makes this lock resettable
+        finish({ raw: res.raw });                  // before close(): closing reports "cancelled"
+        m.close();
+      } catch {
+        err.textContent = "Wrong password. Try again.";
+        err.classList.remove("hidden");
+        shakeEl(m.card);
+        pw.select();
+      } finally { okBtn.disabled = false; }
+    });
+    const m = openModal({ title: title || `🔒 ${folder ? "Folder" : "Page"} “${name}”`, body: form, onClose: () => { if (!switching) finish(null); } });
+  });
+}
+const pwFields = (label = "Password") => [
+  { name: "pw", label, type: "password", placeholder: `At least ${PAGE_MIN} characters` },
+  { name: "pw2", label: "Repeat password", type: "password" }
+];
+function checkPw(v, min = PAGE_MIN) {
+  if (v.pw.length < min) throw new UserError(`Use at least ${min} characters`);
+  if (v.pw !== v.pw2) throw new UserError("The passwords don't match");
+}
+/* Opens a lock if it isn't open yet; throws when the user cancels */
+async function ensureKey(entry) {
+  if (keyCache.has(entry.record.id)) return;
+  if (!(await passwordDialog(entry))) throw new UserError("Password needed. Nothing was changed.");
+}
+/* Asks for every closed lock on the way to a page; false if cancelled */
+async function openChain(room) {
+  const closed = chainFor(room).filter(e => !keyCache.has(e.record.id));
+  for (let i = 0; i < closed.length; i++) {
+    const step = closed.length > 1 ? `Step ${i + 1} of ${closed.length}` : null;
+    if (!(await passwordDialog(closed[i], { step }))) return false;
+  }
+  return true;
+}
+/* Deleting or unlocking protected content asks for its password again, even when open (as in app.js) */
+async function confirmPassword(entry, opts) {
+  const r = await passwordDialog(entry, opts);
+  if (!r) throw new UserError("Password needed. Nothing was changed.");
+  return r;
+}
+
 /* =========================================================
-   SERVER HELPERS
+   LAYOUT TREE HELPERS  (format shared with index.html)
 ========================================================= */
-async function loadRoomFromServer(room) {
-  const res = await fetch(`${API_URL}?room=${encodeURIComponent(room)}`, {
-    cache: "no-store"
+function reconcileLayout(saved, rooms) {
+  const placed = new Set();
+  const clean = items => (Array.isArray(items) ? items : []).reduce((out, item) => {
+    if (typeof item === "string") {
+      if (rooms.includes(item) && !placed.has(item)) { placed.add(item); out.push(item); }
+    } else if (item && typeof item.folder === "string") {
+      out.push({ folder: item.folder, items: clean(item.items) });
+    }
+    return out;
+  }, []);
+  const root = clean(saved);
+  rooms.forEach(r => { if (!placed.has(r)) root.push(r); });
+  return root;
+}
+const isPage = name => it => it === name;
+const isFolder = name => it => typeof it !== "string" && it.folder === name;
+function locate(items, pred, path = []) {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (pred(it)) return { arr: items, idx: i, path };
+    if (typeof it !== "string") {
+      const r = locate(it.items, pred, [...path, it.folder]);
+      if (r) return r;
+    }
+  }
+  return null;
+}
+function removeItem(items, pred) { const l = locate(items, pred); return l ? l.arr.splice(l.idx, 1)[0] : null; }
+const findFolder = (items, name) => { const l = locate(items, isFolder(name)); return l ? l.arr[l.idx] : null; };
+const allFolderNames = items => items.flatMap(it => typeof it === "string" ? [] : [it.folder, ...allFolderNames(it.items)]);
+const allPages = items => items.flatMap(it => typeof it === "string" ? [it] : allPages(it.items));
+const countPages = items => items.reduce((n, it) => n + (typeof it === "string" ? 1 : countPages(it.items)), 0);
+const pathOfPage = name => locate(S.layout, isPage(name))?.path || [];
+const folderPath = name => locate(S.layout, isFolder(name))?.path || [];
+/* Folder choices for a "Move to" / "Location" list.
+   excludeFolder: a folder being moved (it and everything inside it are left out).
+   skip: the place the item is already in ("" = top level), so it isn't offered as a destination. */
+function folderOptions(excludeFolder, { skip } = {}) {
+  const opts = skip === "" ? [] : [{ value: "", label: "Top level" }];
+  const walk = (items, depth) => items.forEach(it => {
+    if (typeof it === "string" || it.folder === excludeFolder) return;
+    const closed = folderClosed(it.folder);
+    if (it.folder !== skip) {
+      opts.push({ value: it.folder, label: "   ".repeat(depth) + (lockOf(S.locks, it.folder) ? "🔒 " : "📁 ") + it.folder });
+    }
+    if (!closed) walk(it.items, depth + 1);
   });
-  return res.json();
+  walk(S.layout, 0);
+  return opts;
+}
+/* "Top level" or the folder's full path, e.g. "Work › Projects" */
+const placeLabel = folder => folder ? [...folderPath(folder), folder].join(" › ") : "Top level";
+
+function checkName(name, ctx, except) {
+  if (!name) throw new UserError("Enter a name");
+  if (name.length > 40) throw new UserError("Keep the name under 40 characters");
+  if (name.includes("/")) throw new UserError("Names can't contain /");
+  const low = name.toLowerCase();
+  if ([...SIDE_PREFIXES, "__"].some(p => low.startsWith(p))) {
+    throw new UserError("Names can't start with image_, files_, history_ or __");
+  }
+  const exceptLow = (except || "").toLowerCase();
+  const taken = [...ctx.rooms, ...allFolderNames(ctx.tree)].map(n => n.toLowerCase()).filter(n => n !== exceptLow);
+  if (taken.includes(low)) throw new UserError("That name is already used");
+}
+function renameKey(map, from, to) {
+  if (!hasOwn(map, from) || from === to) return map;
+  const next = { ...map, [to]: map[from] };
+  delete next[from];
+  return next;
 }
 
-async function saveRoomToServer(room, content) {
-  await fetch(`${API_URL}?room=${encodeURIComponent(room)}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "content-update",
-      content,
-      updatedBy: CURRENT_USER,
-      updatedAt: new Date().toISOString()
-    })
-  });
-}
-
-/* ✅ FIX: using single backend key */
-async function loadRoomsFromServer() {
+/* Re-read pages, layout and locks; apply a change; re-encrypt every page whose lock changes.
+   All needed passwords are asked for before anything is written (same order as app.js). */
+async function commitTree(fn, { busy } = {}) {
+  if (isDirty()) await save({ silent: true });
+  S.treeBusy = true;
+  let moves = [];
+  let busyShown = false;
   try {
-    const res = await fetch(`${API_URL}?room=__rooms__`, { cache: "no-store" });
-    const data = await res.json();
-    return Array.isArray(data) && data.length ? data : ["default"];
-  } catch {
-    return ["default"];
-  }
-}
+    const [rooms, layoutDoc, locks] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY), getLocks()]);
+    const base = rooms.length ? rooms : ["default"];
+    const oldTree = reconcileLayout(parseJSON(layoutDoc.content, []), base);
+    const ctx = { rooms: [...base], tree: structuredClone(oldTree), locks: { ...locks } };
+    await fn(ctx);
+    const newTree = reconcileLayout(ctx.tree, ctx.rooms);
 
-async function saveRoomsToServer(rooms) {
-  await fetch(API_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "rooms-update",
-      rooms
-    })
-  });
-}
-
-/* =========================================================
-   STATUS
-========================================================= */
-async function refreshStatus(room) {
-  const data = await loadRoomFromServer(room);
-  if (data.updatedBy && data.updatedAt) {
-    status.textContent =
-      `Last updated by ${data.updatedBy} at ` +
-      new Date(data.updatedAt).toLocaleTimeString();
-  }
-}
-
-/* =========================================================
-   SAVE-IF-DIRTY
-========================================================= */
-async function saveIfDirty() {
-  if (mode === "text" && textarea.value !== lastServerContent) {
-    await saveRoomToServer(currentRoom, textarea.value);
-    lastServerContent = textarea.value;
-    updateBtn.classList.add("hidden");
-    await refreshStatus(currentRoom);
-    showNotification("✅ Text saved");
-  }
-}
-
-/* =========================================================
-   POLLING
-========================================================= */
-function startPolling() {
-  clearInterval(pollingInterval);
-
-  if (mode !== "text") return;
-
-  pollingInterval = setInterval(async () => {
-    const data = await loadRoomFromServer(currentRoom);
-    const fresh = data.content || "";
-
-    if (fresh !== lastServerContent) {
-      if (textarea.value !== fresh) {
-        updateBtn.classList.remove("hidden");
-      } else {
-        lastServerContent = fresh;
+    for (const room of ctx.rooms) {
+      if (!base.includes(room)) continue;          // new or renamed pages keep their stored form
+      const from = recordFor(room, oldTree, locks), to = recordFor(room, newTree, ctx.locks);
+      if ((from?.id ?? null) !== (to?.id ?? null)) moves.push({ room, from, to });
+    }
+    const nameOf = rec => Object.keys(locks).find(k => locks[k]?.id === rec.id) || Object.keys(ctx.locks).find(k => ctx.locks[k]?.id === rec.id) || "this item";
+    for (const { from, to } of moves) {
+      for (const rec of [from, to]) {
+        if (rec) await ensureKey({ name: nameOf(rec), folder: !base.includes(nameOf(rec)), record: rec });
       }
     }
-  }, 3000);
+
+    // Every password has been asked for; from here on just wait, so cover the page with a spinner
+    if (busy || moves.length) { showBusy(busy || "Updating protected pages…"); busyShown = true; }
+    const addsLock = Object.values(ctx.locks).some(r => !Object.values(locks).some(o => o?.id === r?.id));
+    const locksChanged = JSON.stringify(ctx.locks) !== JSON.stringify(locks);
+    if (JSON.stringify(ctx.rooms) !== JSON.stringify(rooms)) await putRooms(ctx.rooms);
+    if (JSON.stringify(newTree) !== JSON.stringify(oldTree) || !layoutDoc.content) await putDoc(LAYOUT_KEY, JSON.stringify(newTree));
+    if (addsLock) await putDoc(LOCKS_KEY, JSON.stringify(ctx.locks));   // new keys must exist before pages use them
+    const failed = [];
+    let done = 0;
+    if (moves.length > 1) setBusyDetail(`Updating pages… 0 of ${moves.length}`);
+    await runLimited(moves, 4, async ({ room, to }) => {
+      try { await recodePage(room, to, locks, ctx.locks); } catch { failed.push(room); }
+    }, () => { done++; if (moves.length > 1) setBusyDetail(`Updating pages… ${done} of ${moves.length}`); });
+    if (locksChanged) await putDoc(LOCKS_KEY, JSON.stringify(ctx.locks));
+
+    S.rooms = ctx.rooms; S.layout = newTree; S.locks = ctx.locks;
+    S.treeSig = JSON.stringify([S.rooms, S.layout]);
+    if (failed.length) toast(`Couldn't re-lock: ${failed.join(", ")}. Try again later.`, { type: "error", timeout: 8000 });
+  } finally {
+    S.treeBusy = false;
+    if (busyShown) hideBusy();
+  }
+  renderTree();
+  renderPageHead();
+  if (S.room && moves.some(x => x.room === S.room)) await loadText(S.seq);
+  return moves;
+}
+
+async function mutateMeta(fn) {
+  const m = await getJSON(META_KEY, {});
+  const meta = m && typeof m === "object" && !Array.isArray(m) ? m : {};
+  fn(meta);
+  for (const k of Object.keys(meta)) if (!S.rooms.includes(k)) delete meta[k];
+  await putDoc(META_KEY, JSON.stringify(meta));
+  S.meta = meta;
+  renderTree();
+  renderPageHead();
 }
 
 /* =========================================================
-   ROOM RENDER ✅ FIXED
+   SIDEBAR TREE
 ========================================================= */
-function renderRooms() {
-  roomPills.innerHTML = "";
+function renderTree() {
+  const tree = $("tree");
+  const filter = $("treeFilter").value.trim().toLowerCase();
+  const frag = document.createDocumentFragment();
+  // Folders are listed before pages at every level (display only; the saved order is unchanged)
+  const foldersFirst = items => [...items.filter(it => typeof it !== "string"), ...items.filter(it => typeof it === "string")];
+  const build = (items, depth, parent) => {
+    for (const it of foldersFirst(items)) {
+      if (typeof it === "string") {
+        if (!filter || it.toLowerCase().includes(filter)) parent.append(pageRow(it, depth));
+        continue;
+      }
+      const closed = folderClosed(it.folder);       // a locked folder shows nothing inside until unlocked
+      const kids = document.createDocumentFragment();
+      if (!closed) build(it.items, depth + 1, kids);
+      const nameHit = filter && it.folder.toLowerCase().includes(filter);
+      if (filter && !kids.childNodes.length && !nameHit) continue;
+      const open = !closed && (filter ? true : S.open.has(it.folder));
+      parent.append(folderRow(it, depth, open, closed));
+      if (open) parent.append(kids);
+    }
+  };
+  build(S.layout, 0, frag);
+  if (!frag.childNodes.length) frag.append(h("div", { class: "tree-empty" }, filter ? "No pages match that filter." : "No pages yet."));
+  tree.replaceChildren(frag);
+  $("pageCount").textContent = S.rooms.length;
+  updateBulkBar();
+}
 
-  textRooms.forEach(room => {
-    const pill = document.createElement("div");
-    pill.className = "pill" + (room === currentRoom ? " active" : "");
+function pageRow(name, depth) {
+  const exp = S.meta[name]?.expiresAt;
+  const guarded = chainFor(name).length > 0;
+  const row = h("div", {
+    class: "tree-row page" + (name === S.room ? " active" : ""),
+    style: `--depth:${depth}`, draggable: true, tabIndex: 0, title: name,
+    role: "button", "aria-current": name === S.room ? "page" : null
+  },
+    S.selecting
+      ? h("input", { type: "checkbox", class: "tree-check", checked: S.selected.has(name), tabIndex: -1, "aria-label": `Select ${name}`, onclick: e => e.preventDefault() })
+      : h("span", { class: "tree-caret" }),
+    h("span", { class: "tree-icon", title: guarded ? (chainLocked(name) ? "Locked" : "Unlocked for this session") : null },
+      guarded ? (chainLocked(name) ? "🔒" : "🔓") : "📄"),
+    h("span", { class: "tree-name" }, name),
+    exp ? h("span", { class: "tree-badge", title: `Auto-clears in ${timeLeft(exp)}` }, "⏳") : null,
+    h("button", {
+      class: "tree-more", "aria-label": `Options for ${name}`,
+      onclick: e => { e.stopPropagation(); showMenu(e.currentTarget, pageMenu(name)); }
+    }, "⋯"));
+  if (S.selecting && S.selected.has(name)) row.classList.add("selected");
+  const activate = () => { if (S.selecting) toggleSelected(name); else { openRoom(name); closeSidebar(); } };
+  row.addEventListener("click", activate);
+  row.addEventListener("keydown", e => { if ((e.key === "Enter" || (S.selecting && e.key === " ")) && e.target === row) { e.preventDefault(); activate(); } });
+  row.addEventListener("dblclick", e => { e.preventDefault(); renamePage(name); });
+  addDragSource(row, { type: "page", name });
+  return row;
+}
 
-    const label = document.createElement("span");
-    label.textContent = room;
+function folderRow(f, depth, open, closed) {
+  const locked = !!lockOf(S.locks, f.folder);
+  const row = h("div", {
+    class: "tree-row folder", style: `--depth:${depth}`, draggable: true, tabIndex: 0,
+    role: "button", "aria-expanded": String(open), title: closed ? `${f.folder} — enter password to open` : f.folder
+  },
+    h("span", { class: `tree-caret ${open ? "open" : ""}` }, "▶"),
+    h("span", { class: "tree-icon" }, locked ? (closed ? "🔒" : "🔓") : open ? "📂" : "📁"),
+    h("span", { class: "tree-name" }, f.folder),
+    h("span", { class: "tree-sub", title: closed ? null : "Pages in this folder" }, closed ? "" : String(countPages(f.items))),
+    h("button", {
+      class: "tree-more", "aria-label": `Options for folder ${f.folder}`,
+      onclick: e => { e.stopPropagation(); showMenu(e.currentTarget, folderMenu(f.folder)); }
+    }, "⋯"));
+  const toggle = async () => {
+    if (closed) {
+      if (!(await passwordDialog(lockEntry(f.folder)))) return;
+      S.open.add(f.folder);
+    } else if (S.open.has(f.folder)) S.open.delete(f.folder);
+    else S.open.add(f.folder);
+    saveOpen(); renderTree();
+    if (S.room && S.locked && !chainLocked(S.room)) loadText(S.seq);
+  };
+  row.addEventListener("click", toggle);
+  row.addEventListener("keydown", e => { if (e.key === "Enter" && e.target === row) toggle(); });
+  addDragSource(row, { type: "folder", name: f.folder });
+  if (!closed) addDropTarget(row, f.folder);
+  return row;
+}
 
-    label.onclick = () => {
-      currentRoom = room;
-      mode === "text" ? switchRoom(room) : loadImages(room);
-    };
+/* Drag pages and folders in the sidebar */
+function addDragSource(row, payload) {
+  row.addEventListener("dragstart", e => {
+    S.drag = payload;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", payload.name);
+    row.classList.add("dragging");
+    $("rootDrop").classList.remove("hidden");
+  });
+  row.addEventListener("dragend", () => {
+    S.drag = null;
+    row.classList.remove("dragging");
+    $("rootDrop").classList.add("hidden");
+  });
+}
+function addDropTarget(el, folder) {
+  el.addEventListener("dragover", e => { if (!S.drag) return; e.preventDefault(); el.classList.add("drop"); });
+  el.addEventListener("dragleave", () => el.classList.remove("drop"));
+  el.addEventListener("drop", e => {
+    if (!S.drag) return;
+    e.preventDefault(); e.stopPropagation();
+    el.classList.remove("drop");
+    const d = S.drag; S.drag = null;
+    $("rootDrop").classList.add("hidden");
+    moveItem(d, folder).catch(ex => toast(errText(ex), { type: "error" }));
+  });
+}
 
-    pill.appendChild(label);
-    roomPills.appendChild(pill);
+function lockMenuItems(name) {
+  const rec = lockOf(S.locks, name);
+  if (!rec) return [{ icon: "🔑", text: "Set password…", fn: () => setPassword(name) }];
+  return [
+    keyCache.has(rec.id) ? { icon: "🔒", text: "Lock now", fn: () => lockNow(name) } : { icon: "🔓", text: "Unlock…", fn: () => unlockItem(name) },
+    { icon: "🔑", text: "Change password…", fn: () => changePassword(name) },
+    { icon: "🚫", text: "Remove password…", fn: () => removePassword(name) }
+  ];
+}
+function pageMenu(name) {
+  return [
+    { icon: "↗", text: "Open", fn: () => openRoom(name) },
+    { icon: "✎", text: "Rename…", fn: () => renamePage(name) },
+    { icon: "📁", text: "Move to…", fn: () => moveDialog("page", name) },
+    { icon: "🔗", text: "Copy share link", fn: async () => { await copyText(shareUrl(name)); toast("Link copied", { type: "success" }); } },
+    { icon: "⏳", text: "Auto-clear…", fn: () => expiryDialog(name) },
+    { sep: true },
+    ...lockMenuItems(name),
+    { sep: true },
+    { icon: "🗑", text: "Delete page", danger: true, disabled: S.rooms.length <= 1, fn: () => deletePage(name) }
+  ];
+}
+function folderMenu(name) {
+  const closed = folderClosed(name);
+  return [
+    { icon: "📄", text: "New page here", disabled: closed, fn: () => createItem("page", name) },
+    { icon: "📁", text: "New folder here", disabled: closed, fn: () => createItem("folder", name) },
+    { sep: true },
+    { icon: "✎", text: "Rename…", fn: () => renameFolder(name) },
+    { icon: "↪", text: "Move to…", fn: () => moveDialog("folder", name) },
+    { sep: true },
+    ...lockMenuItems(name),
+    { sep: true },
+    { icon: "🗑", text: "Delete folder", danger: true, fn: () => deleteFolder(name) }
+  ];
+}
+
+/* =========================================================
+   BULK SELECT  (tick several pages, then move or delete them together)
+========================================================= */
+const selectablePages = () => S.rooms.filter(r => !hiddenPage(r));
+function setSelecting(on) {
+  S.selecting = on;
+  if (!on) S.selected.clear();
+  $("sidebar").classList.toggle("selecting", on);
+  $("selectBtn").setAttribute("aria-pressed", String(on));
+  $("selectBtn").classList.toggle("lock-on", on);
+  renderTree();
+}
+function toggleSelected(name) {
+  if (S.selected.has(name)) S.selected.delete(name); else S.selected.add(name);
+  renderTree();
+}
+function selectAllVisible() {
+  const all = selectablePages();
+  const everything = all.every(r => S.selected.has(r));
+  if (everything) S.selected.clear(); else all.forEach(r => S.selected.add(r));
+  renderTree();
+}
+function updateBulkBar() {
+  // drop pages that were deleted, renamed or hidden behind a locked folder
+  const ok = new Set(selectablePages());
+  for (const n of [...S.selected]) if (!ok.has(n)) S.selected.delete(n);
+  const n = S.selected.size;
+  $("bulkBar").classList.toggle("hidden", !S.selecting);
+  $("bulkCount").textContent = n ? `${n} page${n > 1 ? "s" : ""} selected` : "Tick pages to select them";
+  $("bulkAllBtn").textContent = ok.size && [...ok].every(r => S.selected.has(r)) ? "Select none" : "Select all";
+  $("bulkMoveBtn").disabled = $("bulkDeleteBtn").disabled = !n;
+}
+
+async function bulkMove() {
+  const names = [...S.selected];
+  if (!names.length) return;
+  // where the pages are now, e.g. "Work (2), Top level (1)"
+  const from = new Map();
+  for (const n of names) { const f = pathOfPage(n).at(-1) || ""; from.set(f, (from.get(f) || 0) + 1); }
+  const fromText = [...from].map(([f, c]) => from.size > 1 ? `${placeLabel(f)} (${c})` : placeLabel(f)).join(", ");
+  // when they all share one folder, that folder isn't offered as a destination
+  const options = folderOptions(null, from.size === 1 ? { skip: [...from.keys()][0] } : {});
+  if (!options.length) return toast("There's no other folder to move these pages to.", { type: "info" });
+  const list = names.length <= 6 ? names.join(", ") : `${names.slice(0, 5).join(", ")} and ${names.length - 5} more`;
+  const r = await formDialog({
+    title: `Move ${names.length} page${names.length > 1 ? "s" : ""}`,
+    note: `Moving from: ${fromText} — ${list}`,
+    fields: [{ name: "dest", label: "Move to", type: "select", value: options[0].value, options }],
+    okLabel: "Move",
+    onSubmit: async v => {
+      const dest = v.dest || null;
+      if (dest && folderClosed(dest)) await ensureKey(lockEntry(dest));
+      // pages that change lock are re-encrypted by commitTree (passwords are asked for first)
+      await commitTree(ctx => {
+        const target = dest ? findFolder(ctx.tree, dest)?.items : ctx.tree;
+        if (!target) throw new UserError("That folder no longer exists");
+        for (const name of names) {
+          const here = locate(ctx.tree, isPage(name));
+          if (!here) continue;                                  // deleted elsewhere meanwhile
+          if (here.arr === target) continue;                    // already there
+          removeItem(ctx.tree, isPage(name));
+          target.push(name);
+        }
+      }, { busy: `Moving ${names.length} page${names.length > 1 ? "s" : ""}…` });
+    }
+  });
+  if (!r) return;
+  if (r.dest) { S.open.add(r.dest); saveOpen(); }
+  setSelecting(false);
+  toast(`Moved ${names.length} page${names.length > 1 ? "s" : ""} to ${r.dest ? `“${r.dest}”` : "top level"}`, { type: "success" });
+}
+
+async function bulkDelete() {
+  const names = [...S.selected];
+  if (!names.length) return;
+  if (S.rooms.filter(r => !names.includes(r)).length < 1) return toast("You need to keep at least one page", { type: "warn" });
+  const ok = await confirmDialog({
+    title: `Delete ${names.length} page${names.length > 1 ? "s" : ""}?`,
+    message: `${names.length <= 6 ? names.join(", ") : `${names.slice(0, 5).join(", ")} and ${names.length - 5} more`} — their text, images, files and history are removed for everyone. This can't be undone.`,
+    okLabel: `Delete ${names.length}`, danger: true
+  });
+  if (!ok) return;
+  try {
+    // protected pages need their password(s) again, even when open (same rule as app.js)
+    await confirmLocksFor(names.flatMap(n => chainFor(n)), `${names.length} page${names.length > 1 ? "s" : ""}`);
+    showBusy(`Deleting ${names.length} page${names.length > 1 ? "s" : ""}…`);
+    try {
+      await commitTree(ctx => {
+        for (const name of names) {
+          removeItem(ctx.tree, isPage(name));
+          delete ctx.locks[name];
+        }
+        ctx.rooms = ctx.rooms.filter(r => !names.includes(r));
+        if (!ctx.rooms.length) throw new UserError("You need to keep at least one page");
+      });
+      let done = 0;
+      await runLimited(names, 4, name => Promise.all(["", ...SIDE_PREFIXES].map(p => putDoc(p + name, p === "image_" ? "[]" : ""))).catch(() => {}),
+        () => { done++; setBusyDetail(`Clearing pages… ${done} of ${names.length}`); });
+    } finally { hideBusy(); }
+    if (names.some(n => S.meta[n])) mutateMeta(m => names.forEach(n => delete m[n])).catch(() => {});
+    names.forEach(n => lsDel(NS + "draft:" + n));
+    setSelecting(false);
+    if (names.includes(S.room)) {
+      clearTimeout(S.autosave);
+      S.room = null;                       // so nothing is saved back to a deleted page
+      await openRoom(S.rooms[0]);
+    }
+    toast(`Deleted ${names.length} page${names.length > 1 ? "s" : ""}`, { type: "success" });
+  } catch (ex) { toast(errText(ex), { type: "error" }); }
+}
+
+function closeSidebar() { $("sidebar").classList.remove("open"); $("backdrop").classList.add("hidden"); }
+function openSidebar() { $("sidebar").classList.add("open"); $("backdrop").classList.remove("hidden"); }
+
+/* =========================================================
+   PASSWORDS  (set / change / remove / lock again — same rules as app.js)
+========================================================= */
+const lockNote = isF => `Text and images${isF ? " of every page in this folder" : ""} are encrypted in your browser with this password, so the server only stores scrambled data. If it's forgotten, it can be reset with the master recovery password. Other files and old versions in History aren't kept for protected pages.`;
+
+async function setPassword(name) {
+  if (!window.crypto?.subtle) return toast("Passwords need the page to be opened over https:// (or localhost).", { type: "error", timeout: 6000 });
+  if (lockOf(S.locks, name)) return toast("This already has a password. Use Change password.", { type: "warn" });
+  const isF = !S.rooms.includes(name);
+  const v = await formDialog({
+    title: `🔑 Set a password for “${name}”`, note: lockNote(isF), noteType: "warn",
+    fields: pwFields(), okLabel: "Set password", onSubmit: v => checkPw(v)
+  });
+  if (!v) return;
+  // The first lock offers to create the master recovery password, so it can be reset later
+  const busyMsg = `Setting the password for “${name}”…`;
+  showBusy(busyMsg);
+  let record = null;
+  try {
+    try { if (!(await getRecovery())) await masterDialog({ fromSetPassword: true }); } catch {}
+    $("busyText").textContent = busyMsg;
+    ({ record } = await createLockRecord(v.pw));
+    await commitTree(ctx => {
+      const exists = isF ? !!findFolder(ctx.tree, name) : ctx.rooms.includes(name);
+      if (!exists) throw new UserError("It was renamed or deleted by someone else");
+      if (lockOf(ctx.locks, name)) throw new UserError("Someone else just set a password on it");
+      ctx.locks[name] = record;
+    }, { busy: `Setting the password for “${name}”…` });
+    // Close it straight away, so it shows as locked now instead of only after a refresh
+    keyCache.delete(record.id);
+    afterLock();
+    toast(`🔒 “${name}” is now password protected and locked${record.mwrap ? "" : " (no master reset)"}`, { type: "success" });
+  } catch (ex) {
+    if (record) { keyCache.delete(record.id); rawCache.delete(record.id); }
+    toast(errText(ex), { type: "error" });
+  } finally { hideBusy(); }
+}
+
+async function changePassword(name) {
+  const entry = lockEntry(name);
+  if (!entry) return;
+  const cur = await passwordDialog(entry, { title: "Current password", message: `Enter the current password for “${name}”.`, okLabel: "Continue" });
+  if (!cur || cur.recovered) { renderAll(); return; }     // the master reset already asked for a new password
+  const v = await formDialog({
+    title: `New password for “${name}”`, fields: pwFields("New password"), okLabel: "Change password",
+    onSubmit: async v => {
+      checkPw(v);
+      if (entry.record.wrap) await saveLockRecord(entry.record.id, r => rewrapLock(r, v.pw, cur.raw));
+    }
+  });
+  if (!v) return;
+  if (!entry.record.wrap) {
+    // Lock from an older version: move the content under a new lock, which can be reset with the master password
+    const { record } = await createLockRecord(v.pw);
+    try {
+      await commitTree(ctx => {
+        if (!lockOf(ctx.locks, name)) throw new UserError("This lock was removed by someone else");
+        ctx.locks[name] = record;
+      }, { busy: `Changing the password for “${name}”…` });
+    } catch (ex) { return toast(errText(ex), { type: "error" }); }
+  }
+  renderAll();
+  toast("Password changed", { type: "success" });
+}
+
+async function removePassword(name) {
+  const entry = lockEntry(name);
+  if (!entry) return;
+  if (!(await passwordDialog(entry, { title: "Current password", message: `Enter the current password for “${name}” to remove it.`, okLabel: "Continue" }))) return;
+  const ok = await confirmDialog({
+    title: `Remove the password from “${name}”?`,
+    message: "Its text and images will be stored as plain text again, readable by anyone with the link.",
+    okLabel: "Remove password", danger: true
+  });
+  if (!ok) return;
+  showBusy(`Removing the password from “${name}”…`);
+  try {
+    await commitTree(ctx => { delete ctx.locks[name]; }, { busy: `Removing the password from “${name}”…` });
+    keyCache.delete(entry.record.id);
+    renderAll();
+    toast("Password removed", { type: "success" });
+  } catch (ex) { toast(errText(ex), { type: "error" }); }
+  finally { hideBusy(); }
+}
+
+async function unlockItem(name) {
+  const entry = lockEntry(name);
+  if (!entry || !(await passwordDialog(entry))) return;
+  S.open.add(name); saveOpen();
+  renderTree();
+  if (S.room && S.locked && !chainLocked(S.room)) await loadText(S.seq);
+}
+async function lockNow(name) {
+  const rec = lockOf(S.locks, name);
+  if (!rec) return;
+  if (isDirty()) await save({ silent: true });
+  keyCache.delete(rec.id);
+  afterLock();
+  toast(`🔒 “${name}” locked`);
+}
+async function lockEverything() {
+  if (isDirty()) await save({ silent: true });
+  keyCache.clear();
+  afterLock();
+  toast("🔒 Everything is locked again");
+}
+/* If the open page is locked now, hide its content until the password is entered again */
+function afterLock() {
+  S.contentCache.clear();
+  if (S.room && chainLocked(S.room)) {
+    clearTimeout(S.autosave);
+    Object.assign(S, { locked: true, serverPlain: "", remoteRaw: null, remotePlain: null });
+    editor.value = "";
+    clearDraft(S.room);
+    clearBanner("conflict");
+    S.images = []; S.files = []; S.filesLoaded = false;
+    renderFiles();
+  }
+  renderAll();
+}
+
+/* =========================================================
+   PAGE & FOLDER OPERATIONS
+========================================================= */
+async function createItem(kind, parent) {
+  const isFolderKind = kind === "folder";
+  const here = parent !== undefined ? parent : (S.room ? pathOfPage(S.room).at(-1) || "" : "");
+  const r = await formDialog({
+    title: isFolderKind ? "New folder" : "New page",
+    fields: [
+      { name: "name", label: "Name", placeholder: isFolderKind ? "e.g. Projects" : "e.g. Meeting notes", maxLength: 40 },
+      { name: "parent", label: "Location", type: "select", value: folderClosed(here) ? "" : here || "", options: folderOptions() }
+    ],
+    okLabel: "Create",
+    onSubmit: async v => {
+      if (v.parent && folderClosed(v.parent)) await ensureKey(lockEntry(v.parent));
+      await commitTree(ctx => {
+        checkName(v.name, ctx);
+        const target = v.parent ? findFolder(ctx.tree, v.parent)?.items : ctx.tree;
+        if (!target) throw new UserError("That folder no longer exists");
+        target.push(isFolderKind ? { folder: v.name, items: [] } : v.name);
+        if (!isFolderKind) ctx.rooms.push(v.name);
+      });
+    }
+  });
+  if (!r) return;
+  if (r.parent) S.open.add(r.parent);
+  if (isFolderKind) { S.open.add(r.name); saveOpen(); renderTree(); toast(`Folder “${r.name}” created`, { type: "success" }); }
+  else {
+    saveOpen();
+    await openRoom(r.name);
+    if (S.mode !== "text") await setMode("text");
+    toast(`Page “${r.name}” created`, { type: "success" });
+    editor.focus();
+  }
+}
+
+async function copyKey(from, to) {
+  const d = await getDoc(from);
+  if (d.content) await putDoc(to, d.content, d.by || userName(), d.at || new Date().toISOString());
+  return !!d.content;
+}
+
+async function renamePage(old) {
+  if (old === S.room && !(await leaveCurrent())) return;
+  const r = await formDialog({
+    title: "Rename page",
+    fields: [{ name: "name", label: "New name", value: old, maxLength: 40 }],
+    okLabel: "Rename",
+    onSubmit: async v => {
+      if (v.name === old) return;
+      checkName(v.name, { rooms: S.rooms, tree: S.layout }, old); // quick check before copying data
+      // Stored text and images are copied as they are, so a protected page stays protected
+      const keys = ["", ...SIDE_PREFIXES];
+      const had = await Promise.all(keys.map(p => copyKey(p + old, p + v.name)));
+      await commitTree(ctx => {
+        checkName(v.name, ctx, old);
+        const l = locate(ctx.tree, isPage(old));
+        if (!l) throw new UserError("This page was deleted by someone else");
+        l.arr[l.idx] = v.name;
+        ctx.rooms = ctx.rooms.map(x => x === old ? v.name : x);
+        ctx.locks = renameKey(ctx.locks, old, v.name);
+      });
+      await Promise.all(keys.map((p, i) => had[i] ? putDoc(p + old, p === "image_" ? "[]" : "") : null));
+      if (S.meta[old]) await mutateMeta(m => { m[v.name] = m[old]; delete m[old]; }).catch(() => {});
+    }
+  });
+  if (!r || r.name === old) return;
+  const draft = lsGet(NS + "draft:" + old);
+  if (draft) { lsSet(NS + "draft:" + r.name, draft); lsDel(NS + "draft:" + old); }
+  if (S.room === old) { S.room = r.name; lsSet(NS + "last-room", r.name); updateUrl(); }
+  renderTree(); renderPageHead();
+  toast(`Renamed to “${r.name}”`, { type: "success" });
+}
+
+async function renameFolder(old) {
+  const r = await formDialog({
+    title: "Rename folder",
+    fields: [{ name: "name", label: "New name", value: old, maxLength: 40 }],
+    okLabel: "Rename",
+    onSubmit: async v => {
+      if (v.name === old) return;
+      await commitTree(ctx => {
+        checkName(v.name, ctx, old);
+        const f = findFolder(ctx.tree, old);
+        if (!f) throw new UserError("This folder no longer exists");
+        f.folder = v.name;
+        ctx.locks = renameKey(ctx.locks, old, v.name);
+      });
+    }
+  });
+  if (!r || r.name === old) return;
+  if (S.open.delete(old)) { S.open.add(r.name); saveOpen(); renderTree(); }
+  toast(`Folder renamed to “${r.name}”`, { type: "success" });
+}
+
+function folderContains(ancestor, name) {
+  const f = findFolder(S.layout, ancestor);
+  return !!f && allFolderNames(f.items).includes(name);
+}
+/* Moving can put pages under a different lock; commitTree re-encrypts them (asking for passwords first) */
+async function moveItem({ type, name }, dest) {
+  if (type === "folder" && dest && (dest === name || folderContains(name, dest))) {
+    throw new UserError("A folder can't be moved inside itself");
+  }
+  const current = type === "page" ? pathOfPage(name).at(-1) || null : (folderPath(name).at(-1) || null);
+  if ((current || null) === (dest || null)) return;
+  await commitTree(ctx => {
+    const item = removeItem(ctx.tree, type === "page" ? isPage(name) : isFolder(name));
+    if (!item) throw new UserError("It was already moved or deleted");
+    const target = dest ? findFolder(ctx.tree, dest)?.items : ctx.tree;
+    if (!target) throw new UserError("That folder no longer exists");
+    target.push(item);
+  });
+  if (dest) { S.open.add(dest); saveOpen(); renderTree(); }
+  toast(`Moved “${name}” to ${dest ? `“${dest}”` : "top level"}`, { type: "success" });
+}
+async function moveDialog(type, name) {
+  const current = type === "page" ? pathOfPage(name).at(-1) || "" : (folderPath(name).at(-1) || "");
+  const exclude = type === "folder" ? name : null;
+  // the place it's already in isn't offered; it's shown as "Moving from" instead
+  const options = folderOptions(exclude, { skip: current });
+  if (!options.length) return toast(`There's no other folder to move “${name}” to.`, { type: "info" });
+  await formDialog({
+    title: `Move “${name}”`,
+    note: `Moving from: ${placeLabel(current)}`,
+    fields: [{ name: "dest", label: "Move to", type: "select", value: options[0].value, options }],
+    okLabel: "Move",
+    onSubmit: v => moveItem({ type, name }, v.dest || null)
+  });
+}
+
+/* Deleting protected content asks for each password that guards it, even when already open */
+async function confirmLocksFor(entries, what) {
+  const seen = new Set();
+  for (const e of entries) {
+    if (!e || seen.has(e.record.id)) continue;
+    seen.add(e.record.id);
+    await confirmPassword(e, { title: "Confirm delete", message: `Enter the password for ${e.folder ? "folder" : "page"} “${e.name}” to delete ${what}.`, okLabel: "Delete", danger: true });
+  }
+}
+
+async function deletePage(name) {
+  if (S.rooms.length <= 1) return toast("You can't delete the only page", { type: "warn" });
+  const ok = await confirmDialog({
+    title: `Delete “${name}”?`,
+    message: "Its text, images, files and version history are removed for everyone. This can't be undone.",
+    okLabel: "Delete page", danger: true
+  });
+  if (!ok) return;
+  try {
+    await confirmLocksFor(chainFor(name), `“${name}”`);
+    await commitTree(ctx => {
+      removeItem(ctx.tree, isPage(name));
+      ctx.rooms = ctx.rooms.filter(r => r !== name);
+      if (!ctx.rooms.length) throw new UserError("You can't delete the only page");
+      delete ctx.locks[name];
+    });
+    await Promise.all(["", ...SIDE_PREFIXES].map(p => putDoc(p + name, p === "image_" ? "[]" : ""))).catch(() => {});
+    if (S.meta[name]) mutateMeta(m => delete m[name]).catch(() => {});
+    lsDel(NS + "draft:" + name);
+    if (S.room === name) {
+      clearTimeout(S.autosave);
+      S.room = null;                       // so nothing is saved back to the deleted page
+      await openRoom(S.rooms[0]);
+    }
+    toast(`Deleted “${name}”`, { type: "success" });
+  } catch (ex) { toast(errText(ex), { type: "error" }); }
+}
+
+async function deleteFolder(name) {
+  const f = findFolder(S.layout, name);
+  const n = f ? countPages(f.items) : 0;
+  const parent = folderPath(name).at(-1);
+  const ok = await confirmDialog({
+    title: `Delete folder “${name}”?`,
+    message: n ? `The ${n} page${n > 1 ? "s" : ""} inside will move to ${parent ? `“${parent}”` : "the top level"}. No pages are deleted.` : "The folder is empty.",
+    okLabel: "Delete folder", danger: true
+  });
+  if (!ok) return;
+  try {
+    await confirmLocksFor([lockEntry(name), ...(f ? allPages(f.items).flatMap(p => chainFor(p)) : [])], `folder “${name}”`);
+    await commitTree(ctx => {
+      const l = locate(ctx.tree, isFolder(name));
+      if (!l) return;
+      l.arr.splice(l.idx, 1, ...l.arr[l.idx].items);
+      delete ctx.locks[name];
+    });
+    S.open.delete(name); saveOpen();
+    toast(`Folder “${name}” deleted`, { type: "success" });
+  } catch (ex) { toast(errText(ex), { type: "error" }); }
+}
+
+/* =========================================================
+   AUTO-CLEAR (expiring pages)
+========================================================= */
+const isExpired = room => { const e = S.meta[room]?.expiresAt; return !!e && Date.parse(e) <= Date.now(); };
+async function expireRoom(room) {
+  if (S.expiring.has(room)) return false;
+  S.expiring.add(room);
+  try {
+    const m = await getJSON(META_KEY, {});
+    const exp = m?.[room]?.expiresAt;
+    if (!exp || Date.parse(exp) > Date.now()) return false;
+    await Promise.all(["", ...SIDE_PREFIXES].map(p => putDoc(p + room, p === "image_" ? "[]" : "")));
+    delete m[room];
+    await putDoc(META_KEY, JSON.stringify(m));
+    S.meta = m;
+    lsDel(NS + "draft:" + room);
+    return true;
+  } catch { return false; }
+  finally { S.expiring.delete(room); }
+}
+async function sweepExpired() {
+  for (const room of Object.keys(S.meta)) {
+    if (room === S.room || !isExpired(room)) continue;
+    await expireRoom(room);
+  }
+  if (S.room && isExpired(S.room) && await expireRoom(S.room)) {
+    toast(`“${S.room}” reached its auto-clear time and was cleared`, { type: "warn" });
+    await loadText(S.seq);
+    if (S.mode === "files") await loadFiles(S.seq);
+  }
+  renderTree(); renderPageHead();
+}
+async function expiryDialog(room = S.room) {
+  const exp = S.meta[room]?.expiresAt;
+  await formDialog({
+    title: `Auto-clear “${room}”`,
+    note: exp
+      ? `Currently set to clear in ${timeLeft(exp)} (${new Date(exp).toLocaleString()}).`
+      : "Good for passwords or one-time content. The page itself stays; its contents are wiped.",
+    fields: [{
+      name: "after", label: "Clear this page's text, images and files after", type: "select", value: "",
+      options: [
+        { value: "", label: exp ? "Keep current timer" : "Never" },
+        { value: "3600000", label: "1 hour" }, { value: "86400000", label: "1 day" },
+        { value: "604800000", label: "7 days" }, { value: "2592000000", label: "30 days" },
+        ...(exp ? [{ value: "off", label: "Turn off auto-clear" }] : [])
+      ]
+    }],
+    okLabel: "Save",
+    onSubmit: async v => {
+      if (!v.after) return;
+      await mutateMeta(m => {
+        if (v.after === "off") delete m[room];
+        else m[room] = { ...(m[room] || {}), expiresAt: new Date(Date.now() + Number(v.after)).toISOString(), setBy: userName() };
+      });
+      toast(v.after === "off" ? "Auto-clear turned off" : `“${room}” will clear in ${timeLeft(S.meta[room].expiresAt)}`, { type: "success" });
+    }
   });
 }
 
 /* =========================================================
-   TEXT MODE
+   OPEN / LOAD A PAGE
 ========================================================= */
-async function switchRoom(room) {
-  await saveIfDirty();
+/* ?page=<name> opens a page directly (same as index.html; ?room= also works) */
+function shareUrl(room) {
+  const u = new URL(location.href);
+  u.search = ""; u.hash = "";
+  if (MOCK) u.searchParams.set("mock", "1");
+  u.searchParams.set("page", room);
+  return u.toString();
+}
+function updateUrl() { try { history.replaceState(null, "", shareUrl(S.room)); } catch {} }
+const isProtected = room => !!recordFor(room);
 
-  textarea.value = "Loading...";
-  textarea.disabled = true;
-
-  const data = await loadRoomFromServer(room);
-
-  textarea.value = data.content || "";
-  lastServerContent = textarea.value;
-
-  textarea.disabled = false;
-  updateBtn.classList.add("hidden");
-
-  renderRooms();
-  await refreshStatus(room);
-  startPolling();
+/* Save the page being left. Returns false if the user chose to stay. */
+async function leaveCurrent() {
+  clearTimeout(S.autosave);
+  if (!isDirty()) return true;
+  if (await save({ silent: true })) return true;
+  if (!isProtected(S.room)) { toast("Couldn't save yet. Your edits are kept as a draft on this device.", { type: "warn", timeout: 5000 }); return true; }
+  return confirmDialog({
+    title: "Leave without saving?",
+    message: "Your latest edits to this protected page couldn't be saved, and protected pages don't keep drafts on this device.",
+    okLabel: "Leave and discard", danger: true
+  });
 }
 
-textarea.addEventListener("input", () => {
-  if (mode !== "text") return;
+function resetPageState() {
+  clearTimeout(S.autosave); clearTimeout(S.retryTimer);
+  Object.assign(S, {
+    serverRaw: "", serverPlain: "", serverBy: null, serverAt: null,
+    remoteRaw: null, remotePlain: null, remoteBy: null, remoteAt: null,
+    encrypted: false, locked: false, saveState: "saved", forceSnap: false,
+    images: [], files: [], imagesRaw: "", filesRaw: "", filesLoaded: false, filesError: false
+  });
+  clearAllBanners();
+  $("filesCount").textContent = "";
+}
 
-  clearTimeout(autosaveTimer);
+async function openRoom(name, { force = false } = {}) {
+  if (!name || (name === S.room && !force)) return;
+  if (S.room && S.room !== name && !(await leaveCurrent())) return;
+  const seq = ++S.seq;
+  S.room = name;
+  lsSet(NS + "last-room", name);
+  resetPageState();
+  pathOfPage(name).forEach(f => S.open.add(f)); saveOpen();
+  updateUrl(); renderTree(); renderPageHead(); updateViews();
+  await loadText(seq);
+  if (seq === S.seq && S.mode === "files") await loadFiles(seq);
+}
 
-  autosaveTimer = setTimeout(async () => {
-    await saveRoomToServer(currentRoom, textarea.value);
-    lastServerContent = textarea.value;
-    updateBtn.classList.add("hidden");
-    await refreshStatus(currentRoom);
-    showNotification("✅ Auto-saved");
-  }, 2000);
+function showState(kind, message, retry) {
+  const card = h("div", { class: "screen-card" },
+    kind === "loading" ? h("div", { class: "spinner" }) : h("div", { class: "screen-icon" }, kind === "error" ? "⚠️" : "ℹ️"),
+    kind === "error" ? h("h3", {}, "Something went wrong") : null,
+    h("p", {}, message),
+    retry ? h("button", { class: "btn primary", onclick: retry }, "Try again") : null);
+  $("stateScreen").replaceChildren(card);
+  $("stateScreen").classList.remove("hidden");
+}
+const hideState = () => $("stateScreen").classList.add("hidden");
+
+/* Decode, refreshing the lock list once if the content uses a lock we haven't seen yet */
+async function decodeFresh(raw) {
+  let plain = await decodeContent(raw);
+  if (plain === null && isEnc(raw) && !recordById(raw.split(":")[1])) {
+    try { S.locks = await getLocks(); } catch {}
+    plain = await decodeContent(raw);
+  }
+  return plain;
+}
+
+async function loadText(seq = S.seq) {
+  const room = S.room;
+  S.loading = true;
+  editor.disabled = true;
+  if (S.mode !== "files") showState("loading", "Loading page…");
+  updateStatus();
+  let d;
+  try { d = await getDoc(room); setOnline(true); }
+  catch {
+    if (seq !== S.seq) return;
+    setOnline(false);
+    showState("error", "Couldn't load this page. Check your connection.", () => loadText(S.seq));
+    return;
+  }
+  if (seq !== S.seq) return;
+  if (isExpired(room) && await expireRoom(room)) {
+    d = { content: "", by: null, at: null };
+    toast("This page reached its auto-clear time and was cleared", { type: "warn" });
+  }
+  S.serverRaw = d.content; S.serverBy = d.by; S.serverAt = d.at;
+  S.encrypted = isProtected(room) || isEnc(d.content);
+  const plain = chainLocked(room) ? null : await decodeFresh(d.content);
+  if (seq !== S.seq) return;
+  S.loading = false;
+  hideState();
+  if (plain === null) {
+    S.locked = true; S.serverPlain = ""; editor.value = "";
+  } else {
+    S.locked = false; S.serverPlain = plain; editor.value = plain;
+    editor.disabled = false;
+    checkDraft();
+  }
+  editor.scrollTop = 0;
+  renderAll();
+  if (S.locked && S.mode !== "files") setTimeout(() => $("unlockInput").focus(), 50);
+}
+
+/* =========================================================
+   SAVING
+========================================================= */
+const isDirty = () => !!S.room && !S.loading && !S.locked && editor.value !== S.serverPlain;
+const canEdit = () => !!S.room && !S.loading && !S.locked;
+
+async function save({ silent = false, force = false, reason = null } = {}) {
+  clearTimeout(S.autosave); clearTimeout(S.retryTimer);
+  if (!canEdit() || editor.value === S.serverPlain) { updateStatus(); return true; }
+  if (S.remoteRaw !== null && !force) { showConflict(); return false; }
+  if (S.saving) { await sleep(200); return save({ silent, force, reason }); }
+
+  const room = S.room, seq = S.seq, plain = editor.value;
+  S.saving = true; S.saveGen++;
+  setSaveState("saving");
+  try {
+    // Check the server first, so a change someone made since our last poll is never overwritten silently
+    const latest = await getDoc(room);
+    if (seq !== S.seq) { S.saving = false; return false; }
+    const echo = S.recentOld.some(x => x.until > Date.now() && x.raw === latest.content);
+    if (latest.content !== S.serverRaw && latest.content !== S.remoteRaw && !echo) {
+      Object.assign(S, { remoteRaw: latest.content, remotePlain: await decodeFresh(latest.content), remoteBy: latest.by, remoteAt: latest.at });
+      if (!force) {
+        S.saving = false;
+        setSaveState("saved");
+        showConflict();
+        return false;
+      }
+    }
+    const raw = await encodeContent(recordFor(room), plain);
+    await maybeSnapshot(room, reason);
+    const replaced = S.remoteRaw ?? S.serverRaw;
+    const at = await putDoc(room, raw);
+    setOnline(true);
+    S.recentOld = [...S.recentOld.filter(x => x.until > Date.now()), { raw: replaced, until: Date.now() + 60000 }];
+    if (seq === S.seq) {
+      Object.assign(S, { serverRaw: raw, serverPlain: plain, serverBy: userName(), serverAt: at, remoteRaw: null, remotePlain: null, encrypted: isEnc(raw) });
+      clearBanner("conflict");
+      if (editor.value === plain) clearDraft(room); else saveDraft();
+      S.contentCache.delete(room);
+    }
+    S.saving = false;
+    setSaveState("saved");
+    return true;
+  } catch (ex) {
+    S.saving = false;
+    if (!(ex instanceof UserError)) setOnline(false);
+    setSaveState("error");
+    if (!silent) toast(ex instanceof UserError ? ex.message : "Couldn't save. Your edits are kept on this device and will retry.", { type: "error" });
+    S.retryTimer = setTimeout(() => { if (S.remoteRaw === null) save({ silent: true }); }, 8000);
+    return false;
+  }
+}
+function scheduleSave() {
+  clearTimeout(S.autosave);
+  S.autosave = setTimeout(() => { if (S.remoteRaw === null) save({ silent: true }); }, AUTOSAVE_DELAY);
+}
+async function manualSave() {
+  if (S.locked) return toast("Unlock the page first", { type: "warn" });
+  if (!isDirty()) return toast("Everything is already saved");
+  if (await save({ force: S.remoteRaw !== null ? false : true })) toast("Saved", { type: "success", timeout: 1800 });
+}
+
+/* =========================================================
+   VERSION HISTORY  (not kept for password-protected pages)
+========================================================= */
+async function pushHistory(room, entry) {
+  const list = parseArr((await getDoc("history_" + room)).content);
+  if (list.length && list[list.length - 1].content === entry.content) return;
+  list.push(entry);
+  while (list.length > HISTORY_LIMIT) list.shift();
+  while (list.length > 1 && JSON.stringify(list).length > HISTORY_MAX_BYTES) list.shift();
+  await putDoc("history_" + room, JSON.stringify(list));
+}
+/* Before overwriting, keep the version being replaced (at most every 10 minutes, or always for clear/restore/overwrite). */
+async function maybeSnapshot(room, reason) {
+  if (S.meta[room]?.expiresAt || isProtected(room)) return;   // auto-clearing and protected pages keep no history
+  const theirs = S.remoteRaw !== null;
+  const raw = theirs ? S.remoteRaw : S.serverRaw;
+  if (!raw || isEnc(raw)) return;
+  if (!reason && !S.forceSnap && Date.now() - (S.lastSnap[room] || 0) < SNAPSHOT_EVERY) return;
+  S.forceSnap = false;
+  try {
+    await pushHistory(room, {
+      content: raw,
+      by: (theirs ? S.remoteBy : S.serverBy) || "Unknown",
+      at: (theirs ? S.remoteAt : S.serverAt) || new Date().toISOString(),
+      reason: reason || "auto"
+    });
+    S.lastSnap[room] = Date.now();
+  } catch { /* history is best-effort; never block a save */ }
+}
+
+async function openHistory() {
+  if (!S.room) return;
+  const room = S.room;
+  const prot = isProtected(room);
+  const list = h("div", { class: "h-list" }, h("div", { class: "p-empty" }, "Loading…"));
+  const pre = h("pre", {}, "Pick a version on the left.");
+  const info = h("span", {}, "");
+  const restoreBtn = h("button", { class: "btn primary sm", disabled: true }, "Restore this version");
+  const copyBtn = h("button", { class: "btn sm", disabled: true }, "Copy");
+  const snapBtn = h("button", { class: "btn sm", disabled: prot }, "＋ Save current version");
+  const wipeBtn = h("button", { class: "btn sm ghost hidden" }, "🗑 Delete old versions");
+  const body = h("div", {},
+    h("div", { class: `note ${prot ? "warn" : ""}` }, prot
+      ? "History isn't kept for password-protected pages, so nothing readable is left outside the lock."
+      : "Versions are kept automatically (at most every 10 minutes while editing) and always before Clear, Restore or overwriting someone's changes. The last 25 are kept."),
+    h("div", { class: "history" }, list,
+      h("div", { class: "h-preview" }, h("div", { class: "h-bar" }, info, h("span", { style: "display:flex;gap:6px" }, copyBtn, restoreBtn)), pre)));
+  const m = openModal({ title: `History · ${room}`, body, size: "wide", actions: [wipeBtn, snapBtn] });
+
+  let entries = [];
+  let chosen = null;
+  async function load() {
+    try { entries = parseArr((await getDoc("history_" + room)).content).reverse(); }
+    catch { list.replaceChildren(h("div", { class: "p-empty" }, "Couldn't load history.")); return; }
+    wipeBtn.classList.toggle("hidden", !(prot && entries.length));
+    if (!entries.length) {
+      list.replaceChildren(h("div", { class: "p-empty" }, S.meta[room]?.expiresAt ? "Auto-clearing pages don't keep history." : prot ? "No old versions stored." : "No saved versions yet."));
+      return;
+    }
+    list.replaceChildren(...entries.map((e, i) => {
+      const btn = h("button", { class: "h-item" },
+        h("strong", {}, new Date(e.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })),
+        h("span", {}, `${e.by || "Unknown"} · ${isEnc(e.content) ? "🔒 locked" : `${e.content.length} chars`}${e.reason && e.reason !== "auto" ? ` · before ${e.reason}` : ""}`));
+      btn.onclick = () => pick(i, btn);
+      return btn;
+    }));
+    list.querySelector(".h-item").click();
+  }
+  async function pick(i, btn) {
+    list.querySelectorAll(".h-item").forEach(b => b.classList.toggle("active", b === btn));
+    const e = entries[i];
+    const plain = await decodeContent(e.content);
+    chosen = plain;
+    pre.textContent = plain === null ? "🔒 This version is locked with a password that isn't open here." : (plain || "(empty page)");
+    info.textContent = `${timeAgo(e.at)} by ${e.by || "Unknown"}`;
+    restoreBtn.disabled = copyBtn.disabled = plain === null || S.locked || room !== S.room;
+  }
+  copyBtn.onclick = async () => { if (chosen !== null) { await copyText(chosen); toast("Copied", { type: "success" }); } };
+  restoreBtn.onclick = async () => {
+    if (chosen === null || room !== S.room || S.locked) return;
+    editor.value = chosen;
+    m.close();
+    if (await save({ force: true, reason: "restore" })) { renderAll(); toast(prot ? "Version restored." : "Version restored. The previous text was saved in History.", { type: "success" }); }
+  };
+  snapBtn.onclick = async () => {
+    snapBtn.disabled = true;
+    try {
+      if (room === S.room && isDirty()) await save({ silent: true });
+      const d = await getDoc(room);
+      if (!d.content) { toast("This page is empty"); return; }
+      await pushHistory(room, { content: d.content, by: d.by || userName(), at: d.at || new Date().toISOString(), reason: "manual" });
+      toast("Current version saved", { type: "success" });
+      await load();
+    } catch (ex) { toast(errText(ex), { type: "error" }); }
+    finally { snapBtn.disabled = prot; }
+  };
+  wipeBtn.onclick = async () => {
+    if (!(await confirmDialog({ title: "Delete old versions?", message: "They were saved before this page was protected and may be readable by anyone with the link.", okLabel: "Delete", danger: true }))) return;
+    try { await putDoc("history_" + room, ""); toast("Old versions deleted", { type: "success" }); await load(); }
+    catch (ex) { toast(errText(ex), { type: "error" }); }
+  };
+  load();
+}
+
+/* =========================================================
+   REMOTE CHANGES & CONFLICTS
+========================================================= */
+function showConflict() {
+  const prot = isProtected(S.room);
+  setBanner("conflict", {
+    type: "warn",
+    text: `⚠️ ${S.remoteBy || "Someone"} changed this page while you were editing. Your edits are safe — choose which version to keep.`,
+    actions: [
+      { label: "Compare", fn: compareDialog },
+      { label: "Load their version", fn: loadTheirs },
+      { label: "Keep mine", primary: true, fn: async () => { if (await save({ force: true, reason: "overwrite" })) toast(prot ? "Saved your version." : "Saved your version. Theirs is in History.", { type: "success" }); } }
+    ]
+  });
+  updateStatus();
+}
+async function loadTheirs() {
+  const room = S.room;
+  const prot = isProtected(room);
+  if (!prot && !S.meta[room]?.expiresAt && editor.value) {   // keep my edits in history first
+    try { await pushHistory(room, { content: editor.value, by: userName(), at: new Date().toISOString(), reason: "discard" }); } catch {}
+  }
+  Object.assign(S, { serverRaw: S.remoteRaw, serverBy: S.remoteBy, serverAt: S.remoteAt, encrypted: prot || isEnc(S.remoteRaw) });
+  if (S.remotePlain === null) { S.locked = true; S.serverPlain = ""; editor.value = ""; }
+  else { S.serverPlain = S.remotePlain; editor.value = S.remotePlain; }
+  S.remoteRaw = S.remotePlain = null;
+  clearDraft(room);
+  clearBanner("conflict");
+  renderAll();
+  toast(prot ? "Loaded their version." : "Loaded their version. Yours was saved in History.", { type: "success" });
+}
+function compareDialog() {
+  const theirs = S.remotePlain === null ? "🔒 Their version is locked with a password that isn't open here." : S.remotePlain;
+  openModal({
+    title: "Compare versions", size: "wide",
+    body: h("div", { class: "compare" },
+      h("div", {}, h("h5", {}, `Theirs · ${S.remoteBy || "Someone"}`), h("pre", {}, theirs || "(empty)")),
+      h("div", {}, h("h5", {}, "Yours (unsaved)"), h("pre", {}, editor.value || "(empty)")))
+  });
+}
+
+function setEditorValueKeepCursor(v) {
+  const { selectionStart: a, selectionEnd: b, scrollTop } = editor;
+  editor.value = v;
+  editor.setSelectionRange(Math.min(a, v.length), Math.min(b, v.length));
+  editor.scrollTop = scrollTop;
+}
+
+async function refreshText() {
+  if (!S.room || S.loading || S.saving) return;
+  const room = S.room, seq = S.seq, gen = S.saveGen;
+  let d;
+  try { d = await getDoc(room); setOnline(true); } catch { setOnline(false); return; }
+  if (seq !== S.seq || gen !== S.saveGen || S.loading || S.saving) return;
+  if (d.content === S.serverRaw) {
+    if (S.remoteRaw !== null) { S.remoteRaw = S.remotePlain = null; clearBanner("conflict"); updateStatus(); }
+    return;
+  }
+  // Cloudflare KV can briefly return the value we just replaced; ignore that echo
+  if (S.recentOld.some(x => x.until > Date.now() && x.raw === d.content)) return;
+  if (d.content === S.remoteRaw) return;
+
+  const plain = chainLocked(room) ? null : await decodeFresh(d.content);
+  if (seq !== S.seq || gen !== S.saveGen) return;
+  const clean = S.locked || editor.value === S.serverPlain;
+  if (clean) {
+    const wasLocked = S.locked;
+    Object.assign(S, { serverRaw: d.content, serverBy: d.by, serverAt: d.at, encrypted: isProtected(room) || isEnc(d.content) });
+    if (plain === null) {
+      if (!wasLocked) toast(`${d.by || "Someone"} protected this page with a password`, { type: "warn" });
+      S.locked = true; S.serverPlain = ""; editor.value = "";
+    } else {
+      S.locked = false; S.serverPlain = plain;
+      editor.disabled = false;
+      setEditorValueKeepCursor(plain);
+      $("content").classList.remove("flash"); void $("content").offsetWidth; $("content").classList.add("flash");
+      if (!wasLocked) notify(`“${room}” was updated by ${d.by || "someone"}`);
+    }
+    renderAll();
+  } else {
+    Object.assign(S, { remoteRaw: d.content, remotePlain: plain, remoteBy: d.by, remoteAt: d.at });
+    showConflict();
+    notify(`“${room}” was changed by ${d.by || "someone"} while you were editing`);
+  }
+}
+
+async function refreshTree() {
+  if (S.treeBusy) return;
+  let rooms, layoutDoc, meta, locks;
+  try { [rooms, layoutDoc, meta, locks] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY), getJSON(META_KEY, {}), getLocks()]); }
+  catch { return; }
+  if (S.treeBusy) return;
+  const locksChanged = JSON.stringify(locks) !== JSON.stringify(S.locks);
+  S.locks = locks;
+  const base = rooms.length ? rooms : ["default"];
+  const layout = reconcileLayout(parseJSON(layoutDoc.content, []), base);
+  const sig = JSON.stringify([base, layout]);
+  const metaChanged = JSON.stringify(meta) !== JSON.stringify(S.meta);
+  S.meta = meta && typeof meta === "object" && !Array.isArray(meta) ? meta : {};
+  if (sig !== S.treeSig) {
+    S.rooms = base; S.layout = layout; S.treeSig = sig;
+    renderTree(); renderPageHead();
+    if (S.room && !base.includes(S.room)) {
+      toast(`“${S.room}” was renamed or deleted by someone else`, { type: "warn", timeout: 6000 });
+      clearTimeout(S.autosave);
+      S.room = null;
+      openRoom(base[0]);
+      return;
+    }
+  } else if (metaChanged || locksChanged) { renderTree(); renderPageHead(); }
+  // A lock added or removed elsewhere changes what the open page needs
+  if (locksChanged && S.room && !isDirty()) {
+    if (chainLocked(S.room) && !S.locked) afterLock();
+    else if (!chainLocked(S.room) && S.locked) loadText(S.seq);
+    else updateViews();
+  }
+  if (Object.keys(S.meta).some(isExpired)) sweepExpired();
+}
+
+/* =========================================================
+   LOCAL DRAFTS (offline safety net; never for protected pages)
+========================================================= */
+function saveDraft() {
+  if (!S.room || S.locked || isProtected(S.room)) return;
+  if (editor.value === S.serverPlain) return clearDraft(S.room);
+  lsSet(NS + "draft:" + S.room, JSON.stringify({ content: editor.value, base: S.serverPlain, at: Date.now() }));
+}
+const clearDraft = room => lsDel(NS + "draft:" + room);
+function checkDraft() {
+  const d = parseJSON(lsGet(NS + "draft:" + S.room), null);
+  if (!d) return;
+  if (isProtected(S.room) || d.content === S.serverPlain) return clearDraft(S.room);
+  if (d.base === S.serverPlain) {
+    editor.value = d.content;
+    S.forceSnap = true;
+    scheduleSave();
+    toast("Restored unsaved edits from your last visit", { type: "info" });
+    return;
+  }
+  setBanner("draft", {
+    type: "info",
+    text: `📝 You have unsaved edits on this device from ${timeAgo(d.at)}, but the page has changed since then.`,
+    actions: [
+      { label: "Discard my draft", fn: () => { clearDraft(S.room); clearBanner("draft"); } },
+      { label: "Restore my draft", primary: true, fn: () => { editor.value = d.content; S.forceSnap = true; clearBanner("draft"); onEditorInput(); } }
+    ]
+  });
+}
+
+/* =========================================================
+   LOCK SCREEN & LOCK BUTTON
+========================================================= */
+/* Fills the lock screen for the next closed lock on the way to the open page */
+function renderLockScreen() {
+  const entry = S.room ? firstClosed(S.room) : null;
+  const eye = $("unlockInput").parentNode.querySelector(".pw-eye");
+  if (!$("unlockInput").value && $("unlockInput").type !== "password" && eye) eye.click();   // start hidden again
+  const missing = !entry && S.locked;                  // sealed with a lock that no longer exists
+  $("lockTitle").textContent = missing ? "Can't open this page"
+    : entry ? `${entry.folder ? "Folder" : "Page"} “${entry.name}” is locked` : "Locked";
+  const all = S.room ? chainFor(S.room).filter(e => !keyCache.has(e.record.id)) : [];
+  $("lockText").textContent = missing
+    ? "Its text was locked with a password record that isn't in the lock list any more (it may have been removed in another app)."
+    : `Enter its password to read and edit this page.${all.length > 1 ? ` (${all.length} passwords needed — folder first.)` : ""} Passwords stay on this device.`;
+  $("unlockForm").classList.toggle("hidden", missing || !entry);
+  const extra = $("lockExtra");
+  extra.replaceChildren();
+  if (entry) {
+    if (entry.record.wrap && entry.record.mwrap) {
+      extra.append(h("button", { class: "link-btn", type: "button", onclick: async () => {
+        if (await masterResetDialog(entry)) afterUnlock();
+      } }, "Forgot password? Reset it with the master password"));
+    } else {
+      extra.append(h("span", { class: "hint" }, entry.record.wrap
+        ? "This lock can't be reset yet: it gets a master-password copy the next time it's unlocked here."
+        : "This older lock can't be reset. After unlocking, use Change password once to enable reset."));
+    }
+  }
+}
+function afterUnlock() {
+  S.contentCache.clear();
+  renderTree();
+  if (S.room && !chainLocked(S.room)) {
+    loadText(S.seq).then(() => {
+      toast("Unlocked for this session", { type: "success" });
+      if (S.mode === "files") loadFiles(S.seq);
+      else if (S.mode === "text") editor.focus();
+    });
+  } else renderAll();
+}
+{ // give the lock screen's password box a show/hide button
+  const ui = $("unlockInput");
+  const parent = ui.parentNode, next = ui.nextSibling;   // read before pwWrap moves the box
+  parent.insertBefore(pwWrap(ui), next);
+}
+$("unlockForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const entry = S.room && firstClosed(S.room);
+  const pw = $("unlockInput").value;
+  if (!entry || !pw) return;
+  try {
+    const res = await openWithPassword(entry.record, pw);
+    rememberKey(entry.record.id, res.key, res.raw);
+    ensureMasterWrap(entry.record, res.raw);
+    $("unlockInput").value = "";
+    $("unlockError").classList.add("hidden");
+    afterUnlock();
+  } catch {
+    $("unlockError").classList.remove("hidden");
+    shakeEl($("lockScreen").querySelector(".screen-card"));
+    $("unlockInput").select();
+  }
+});
+
+/* Toolbar "Lock" button: everything about passwords for the open page */
+async function openLockDialog() {
+  if (!S.room) return;
+  if (S.locked) { if (S.mode === "files") await setMode("text"); $("unlockInput").focus(); return; }
+  if (!window.crypto?.subtle) return toast("Passwords need the page to be opened over https:// (or localhost).", { type: "error", timeout: 6000 });
+  const room = S.room;
+  const own = lockOf(S.locks, room);
+  const folderLocks = chainFor(room).filter(e => e.folder);
+  const parent = pathOfPage(room).at(-1);
+  const choice = (ico, title, sub, fn, danger) =>
+    h("button", { class: `choice ${danger ? "danger" : ""}`, onclick: () => { m.close(); fn(); } },
+      h("span", { class: "c-ico" }, ico), h("div", {}, h("strong", {}, title), h("span", {}, sub)));
+  const items = [];
+  if (folderLocks.length) {
+    items.push(h("div", { class: "note" }, `This page is protected by folder ${folderLocks.map(e => `“${e.name}”`).join(" and ")}.`));
+  }
+  if (own) {
+    items.push(
+      choice("🔒", "Lock now", "Close it on this device until the password is entered again", () => lockNow(room)),
+      choice("🔑", "Change password", "Needs the current password (or the master password)", () => changePassword(room)),
+      choice("🚫", "Remove password", "Store this page's text and images as plain text again", () => removePassword(room), true));
+  } else {
+    items.push(choice("🔑", folderLocks.length ? "Add a password just for this page" : "Set a password for this page",
+      "Text and images are encrypted in your browser", () => setPassword(room)));
+    if (parent && !lockOf(S.locks, parent)) {
+      items.push(choice("📁", `Set a password for folder “${parent}”`, "Protects every page inside it", () => setPassword(parent)));
+    }
+  }
+  for (const e of folderLocks) {
+    items.push(choice("🔒", `Lock folder “${e.name}” now`, "Close it on this device", () => lockNow(e.name)));
+  }
+  items.push(choice("🛡", "Master recovery password", "One password that can reset any forgotten password", () => masterDialog()));
+  const m = openModal({ title: `🔐 Passwords · ${room}`, body: h("div", { class: "choice-list" }, items) });
+}
+
+/* =========================================================
+   MARKDOWN PREVIEW  (all text is escaped; only safe links)
+========================================================= */
+const KW = new Set(("const let var function return if else for while do switch case break continue new class extends import from export default async await try catch finally throw typeof instanceof in of true false null undefined this def elif lambda pass None True False self public private protected static void int string bool fn struct impl use mod pub select insert update delete where join and or not then fi echo").split(" "));
+function highlight(code) {
+  const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<=^|\s)#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][\w$]*)/gm;
+  let out = "", last = 0, m;
+  while ((m = re.exec(code))) {
+    out += escapeHtml(code.slice(last, m.index));
+    const [tok, com, str, num, word] = m;
+    if (com) out += `<span class="tk-c">${escapeHtml(tok)}</span>`;
+    else if (str) out += `<span class="tk-s">${escapeHtml(tok)}</span>`;
+    else if (num) out += `<span class="tk-n">${tok}</span>`;
+    else if (KW.has(word)) out += `<span class="tk-k">${tok}</span>`;
+    else out += escapeHtml(tok);
+    last = m.index + tok.length;
+  }
+  return out + escapeHtml(code.slice(last));
+}
+const safeUrl = u => /^(https?:\/\/|mailto:)/i.test(u);
+function inlineMd(text) {
+  const slots = [];
+  const keep = html => `\u0000${slots.push(html) - 1}\u0000`;
+  let s = String(text).replace(/\u0000/g, "");
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${escapeHtml(c)}</code>`));
+  s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (all, label, url) =>
+    safeUrl(url) ? keep(`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`) : all);
+  s = s.replace(/\bhttps?:\/\/[^\s<>"'`]*[^\s<>"'`.,;:!?)\]]/g, url =>
+    keep(`<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`));
+  s = escapeHtml(s)
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>")
+    .replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>")
+    .replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[i]);
+}
+const RE_FENCE = /^```\s*([\w+#.-]*)\s*$/, RE_HEAD = /^(#{1,6})\s+(.*)$/, RE_HR = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
+const RE_QUOTE = /^>\s?/, RE_LIST = /^\s*([-*+]|\d+[.)])\s+/, RE_TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const startsBlock = l => /^```/.test(l) || RE_HEAD.test(l) || RE_HR.test(l) || RE_QUOTE.test(l) || RE_LIST.test(l);
+function codeBlock(code, lang) {
+  return `<div class="code-block"><div class="code-head"><span>${escapeHtml(lang || "code")}</span><button type="button" class="btn sm ghost code-copy">Copy</button></div><pre><code>${highlight(code)}</code></pre></div>`;
+}
+function renderMarkdown(src) {
+  const lines = src.replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0, m;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    if ((m = line.match(RE_FENCE))) {
+      const buf = []; i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      out.push(codeBlock(buf.join("\n"), m[1]));
+      continue;
+    }
+    if ((m = line.match(RE_HEAD))) { const n = m[1].length; out.push(`<h${n}>${inlineMd(m[2])}</h${n}>`); i++; continue; }
+    if (RE_HR.test(line)) { out.push("<hr>"); i++; continue; }
+    if (RE_QUOTE.test(line)) {
+      const buf = [];
+      while (i < lines.length && RE_QUOTE.test(lines[i])) buf.push(lines[i++].replace(RE_QUOTE, ""));
+      out.push(`<blockquote>${renderMarkdown(buf.join("\n"))}</blockquote>`);
+      continue;
+    }
+    if ((m = line.match(RE_LIST))) {
+      const tag = /\d/.test(m[1]) ? "ol" : "ul";
+      const items = [];
+      while (i < lines.length && RE_LIST.test(lines[i])) {
+        const t = lines[i++].replace(RE_LIST, "");
+        const task = t.match(/^\[([ xX])\]\s+(.*)$/);
+        items.push(task
+          ? `<li class="task"><input type="checkbox" disabled${task[1] !== " " ? " checked" : ""}> ${inlineMd(task[2])}</li>`
+          : `<li>${inlineMd(t)}</li>`);
+      }
+      out.push(`<${tag}>${items.join("")}</${tag}>`);
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && RE_TABLE_SEP.test(lines[i + 1])) {
+      const cells = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+      const head = cells(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) rows.push(cells(lines[i++]));
+      out.push(`<div class="table-wrap"><table><thead><tr>${head.map(c => `<th>${inlineMd(c)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${inlineMd(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
+      continue;
+    }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !(buf.length && startsBlock(lines[i]))) buf.push(lines[i++]);
+    out.push(`<p>${buf.map(inlineMd).join("<br>")}</p>`);
+  }
+  return out.join("\n");
+}
+function renderPreview() {
+  const text = editor.value;
+  $("preview").innerHTML = text.trim()
+    ? renderMarkdown(text)
+    : `<div class="empty-hint"><div class="big">👁</div>Nothing to preview yet.<br>Write in Edit mode — <code>#</code> headings, <code>**bold**</code>, lists, tables and <code>\`\`\`</code> code blocks are supported.</div>`;
+}
+$("preview").addEventListener("click", async e => {
+  const btn = e.target.closest(".code-copy");
+  if (!btn) return;
+  await copyText(btn.closest(".code-block").querySelector("code").textContent);
+  btn.textContent = "Copied ✓";
+  setTimeout(() => (btn.textContent = "Copy"), 1500);
 });
 
 /* =========================================================
-   IMAGE MODE
+   IMAGES & FILES
 ========================================================= */
-async function loadImages(room) {
-  const data = await loadRoomFromServer("image_" + room);
-
-  let imgs = [];
+function readAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+/* Images live in "image_<page>" (a JSON list, sealed with the page's lock when protected — same as app.js).
+   Other files live in "files_<page>" and are never encrypted, so they're
+   not allowed on protected pages. */
+const IMG_LOCKED_MSG = "Unlock this page to see or change its images.";
+const FILES_PROTECTED_MSG = "Only images can be added to password-protected pages (other files aren't encrypted).";
+async function readImages(room) {
+  const raw = (await getDoc("image_" + room)).content;
+  const plain = chainLocked(room) ? null : await decodeFresh(raw);
+  return { raw, list: plain === null ? null : parseArr(plain).filter(x => typeof x === "string") };
+}
+async function writeImages(room, list) {
+  const raw = await encodeContent(recordFor(room), JSON.stringify(list));
+  await putDoc("image_" + room, raw);
+  return raw;
+}
+function setFiles(imgRaw, imgList, filRaw) {
+  S.imagesRaw = imgRaw; S.filesRaw = filRaw;
+  S.imagesLocked = imgList === null;
+  S.images = imgList || [];
+  S.files = parseArr(filRaw).filter(f => f && typeof f.data === "string");
+  S.filesLoaded = true; S.filesError = false;
+  const n = S.images.length + S.files.length;
+  $("filesCount").textContent = n ? n : "";
+}
+async function loadFiles(seq = S.seq) {
+  const room = S.room;
+  S.filesLoading = true; renderFiles();
   try {
-    imgs = JSON.parse(data.content || "[]");
+    const [img, fil] = await Promise.all([readImages(room), getDoc("files_" + room)]);
+    if (seq !== S.seq) return;
+    setFiles(img.raw, img.list, fil.content);
+  } catch {
+    if (seq !== S.seq) return;
+    S.filesError = true;
+  }
+  S.filesLoading = false;
+  renderFiles(); updateCounts();
+}
+async function refreshFiles() {
+  if (!S.room || !S.filesLoaded || S.filesLoading) return;
+  const room = S.room, seq = S.seq, gen = S.filesGen;
+  try {
+    const [imgDoc, fil] = await Promise.all([getDoc("image_" + room), getDoc("files_" + room)]);
+    if (seq !== S.seq || gen !== S.filesGen) return;
+    if (imgDoc.content !== S.imagesRaw || fil.content !== S.filesRaw) {
+      const plain = chainLocked(room) ? null : await decodeFresh(imgDoc.content);
+      if (seq !== S.seq || gen !== S.filesGen) return;
+      setFiles(imgDoc.content, plain === null ? null : parseArr(plain).filter(x => typeof x === "string"), fil.content);
+      renderFiles(); updateCounts();
+    }
   } catch {}
-
-  renderImages(imgs);
 }
 
-async function saveImages(room, images) {
-  await fetch(`${API_URL}?room=image_${encodeURIComponent(room)}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      type: "content-update",
-      content: JSON.stringify(images),
-      updatedBy: CURRENT_USER,
-      updatedAt: new Date().toISOString()
-    })
-  });
+function extFor(mime) {
+  const m = { "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg", "image/bmp": "bmp" };
+  return m[mime] || (mime.split("/")[1] || "bin").replace(/[^a-z0-9]/gi, "").slice(0, 5);
 }
-
-function renderImages(images) {
-  currentImages = images;
-  imageGallery.innerHTML = "";
-
-  images.forEach((src, index) => {
-    const wrapper = document.createElement("div");
-
-    const img = document.createElement("img");
-    img.src = src;
-
-    const remove = document.createElement("button");
-    remove.textContent = "×";
-
-    remove.onclick = async () => {
-      currentImages.splice(index, 1);
-      await saveImages(currentRoom, currentImages);
-      renderImages(currentImages);
-      showNotification("🖼️ Image removed");
-    };
-
-    wrapper.appendChild(img);
-    wrapper.appendChild(remove);
-    imageGallery.appendChild(wrapper);
-  });
+const mimeOf = url => url.slice(5, url.indexOf(";")) || "application/octet-stream";
+async function downloadDataUrl(url, name) {
+  const blob = await (await fetch(url)).blob();
+  const href = URL.createObjectURL(blob);
+  const a = h("a", { href, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 4000);
 }
-
-imageInput.onchange = async () => {
-  const file = imageInput.files[0];
-  if (!file) return;
-
-  const reader = new FileReader();
-  reader.onload = async () => {
-    currentImages.push(reader.result);
-    await saveImages(currentRoom, currentImages);
-    renderImages(currentImages);
-    showNotification("🖼️ Image uploaded & saved");
-  };
-
-  reader.readAsDataURL(file);
-};
-
-/* =========================================================
-   MODE SWITCH
-========================================================= */
-function setMode(newMode) {
-  mode = newMode;
-
-  if (mode === "text") {
-    textModeBtn.classList.add("active");
-    imageModeBtn.classList.remove("active");
-
-    textarea.classList.remove("hidden");
-    imageModeEl.classList.add("hidden");
-
-    currentRoom = textRooms[0];
-    renderRooms();
-    switchRoom(currentRoom);
-
-  } else {
-    imageModeBtn.classList.add("active");
-    textModeBtn.classList.remove("active");
-
-    textarea.classList.add("hidden");
-    imageModeEl.classList.remove("hidden");
-
-    currentRoom = imageRooms[0];
-    renderRooms();
-    loadImages(currentRoom);
-  }
+async function copyImage(url) {
+  try {
+    let blob = await (await fetch(url)).blob();
+    if (blob.type !== "image/png") {
+      const img = new Image(); img.src = url; await img.decode();
+      const c = h("canvas", { width: img.naturalWidth, height: img.naturalHeight });
+      c.getContext("2d").drawImage(img, 0, 0);
+      blob = await new Promise(r => c.toBlob(r, "image/png"));
+    }
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    toast("Image copied to clipboard", { type: "success" });
+  } catch { toast("Your browser couldn't copy this image. Try Download instead.", { type: "error" }); }
 }
+const fileIcon = (type, name) => /pdf/.test(type) ? "📕" : /zip|rar|7z|tar|gz/.test(type + name) ? "🗜" : /sheet|excel|csv/.test(type + name) ? "📊"
+  : /word|document/.test(type) ? "📝" : /presentation|powerpoint/.test(type) ? "📽" : /audio/.test(type) ? "🎵" : /video/.test(type) ? "🎬" : /text|json|xml/.test(type) ? "📄" : "📦";
 
-textModeBtn.onclick = () => setMode("text");
-imageModeBtn.onclick = () => setMode("image");
+function renderFiles() {
+  const body = $("filesBody");
+  const prot = S.room ? isProtected(S.room) : false;
+  const totalImg = S.imagesRaw.length, totalFil = S.filesRaw.length;
+  const used = Math.max(totalImg, totalFil);
+  $("storageText").textContent = S.filesLoaded && !S.imagesLocked
+    ? `${S.images.length} image${S.images.length === 1 ? "" : "s"} · ${S.files.length} file${S.files.length === 1 ? "" : "s"} · ${fmtBytes(totalImg + totalFil)} stored${prot ? " · 🔒 images encrypted" : ""}`
+    : "";
+  const pct = Math.min(100, used / KEY_LIMIT_BYTES * 100);
+  $("meter").classList.toggle("full", pct > 85);
+  $("meter").firstElementChild.style.width = `${pct}%`;
+  $("meter").title = `${fmtBytes(used)} of about ${fmtBytes(KEY_LIMIT_BYTES)} per page`;
+  $("dropzone").classList.toggle("hidden", !!S.imagesLocked);
+  $("dropzone").querySelector(".dz-text span").textContent = prot
+    ? "Images up to 2 MB each — encrypted with this page's password."
+    : "Images and other files, up to 2 MB each. Select several at once.";
 
-/* =========================================================
-   ACTIONS
-========================================================= */
-saveBtn.onclick = async () => {
-  await saveIfDirty();
-  showNotification("✅ Saved manually");
-};
-
-copyBtn.onclick = () =>
-  mode === "text" && navigator.clipboard.writeText(textarea.value);
-
-clearBtn.onclick = async () => {
-  if (mode === "text") textarea.value = "";
-  if (mode === "image") {
-    currentImages = [];
-    await saveImages(currentRoom, []);
-    renderImages([]);
-    showNotification("🖼️ Images cleared");
-  }
-};
-
-/* =========================================================
-   MODAL ✅ FIXED ROOM SAVE
-========================================================= */
-addPageBtn.onclick = () => {
-  roomModal.classList.remove("hidden");
-};
-
-closeModalBtn.onclick = cancelModal.onclick = () => {
-  roomModal.classList.add("hidden");
-};
-
-createRoomBtn.onclick = async () => {
-  const name = roomNameInput.value.trim();
-
-  if (!name || textRooms.includes(name)) {
-    roomError.classList.remove("hidden");
-    modalContent.classList.add("shake");
-    setTimeout(() => modalContent.classList.remove("shake"), 250);
+  if (S.filesLoading && !S.filesLoaded) { body.replaceChildren(h("div", { class: "empty-hint" }, h("div", { class: "spinner" }), "Loading files…")); return; }
+  if (S.filesError) {
+    body.replaceChildren(h("div", { class: "empty-hint" }, h("div", { class: "big" }, "⚠️"), "Couldn't load files. ",
+      h("button", { class: "btn sm", onclick: () => loadFiles() }, "Try again")));
     return;
   }
+  if (S.imagesLocked) {
+    body.replaceChildren(h("div", { class: "empty-hint" }, h("div", { class: "big" }, "🔒"), IMG_LOCKED_MSG, h("br"), h("br"),
+      h("button", { class: "btn primary sm", onclick: async () => { if (S.room && await openChain(S.room)) afterUnlock(); } }, "Unlock")));
+    return;
+  }
+  if (!S.images.length && !S.files.length) {
+    body.replaceChildren(h("div", { class: "empty-hint" }, h("div", { class: "big" }, "🖼"), "No images or files on this page yet."));
+    return;
+  }
+  const parts = [];
+  if (S.images.length) {
+    parts.push(h("div", { class: "files-section" }, h("h4", {}, `Images · ${S.images.length}`),
+      h("div", { class: "gallery" }, S.images.map((src, i) => h("figure", { class: "img-card" },
+        h("img", { src, alt: `Image ${i + 1}`, loading: "lazy", onclick: () => openLightbox(i) }),
+        h("div", { class: "img-actions" },
+          h("button", { title: "View", "aria-label": "View", onclick: () => openLightbox(i) }, "⤢"),
+          h("button", { title: "Copy image", "aria-label": "Copy image", onclick: () => copyImage(src) }, "⧉"),
+          h("button", { title: "Download", "aria-label": "Download", onclick: () => downloadDataUrl(src, `${S.room}-image-${i + 1}.${extFor(mimeOf(src))}`) }, "⬇"),
+          h("button", { class: "del", title: "Delete", "aria-label": "Delete", onclick: () => removeImage(src) }, "🗑")))))));
+  }
+  if (S.files.length) {
+    parts.push(h("div", { class: "files-section" }, h("h4", {}, `Files · ${S.files.length}`),
+      prot ? h("div", { class: "note warn" }, "These files were added before the page was protected and are not encrypted. Download and delete them if they're sensitive.") : null,
+      h("div", { class: "file-list" }, S.files.map(f => h("div", { class: "file-row" },
+        h("div", { class: "file-ico" }, fileIcon(f.type || "", f.name || "")),
+        h("div", { class: "file-info" },
+          h("div", { class: "file-name", title: f.name }, f.name),
+          h("div", { class: "file-sub" }, `${fmtBytes(f.size || dataUrlBytes(f.data))} · ${f.by || "Unknown"} · ${f.at ? timeAgo(f.at) : ""}`)),
+        h("button", { class: "btn sm", onclick: () => downloadDataUrl(f.data, f.name || "file") }, "⬇ Download"),
+        h("button", { class: "btn sm ghost", title: "Delete", "aria-label": `Delete ${f.name}`, onclick: () => removeFile(f.id) }, "🗑"))))));
+  }
+  body.replaceChildren(...parts);
+}
 
-  textRooms.push(name);
-  imageRooms.push(name);
+let filesChain = Promise.resolve();
+const queueFiles = fn => (filesChain = filesChain.then(fn, fn));
 
-  await saveRoomsToServer(textRooms); // ✅ FIXED
+function addFiles(list) {
+  const picked = [...list];
+  if (!picked.length || !S.room) return;
+  const room = S.room;
+  return queueFiles(async () => {
+    if (chainLocked(room)) return toast(IMG_LOCKED_MSG, { type: "warn" });
+    const prot = isProtected(room);
+    const tooBig = picked.filter(f => f.size > MAX_FILE_BYTES);
+    if (tooBig.length) toast(`Skipped (over 2 MB): ${tooBig.map(f => f.name).join(", ")}`, { type: "warn", timeout: 6000 });
+    let ok = picked.filter(f => f.size <= MAX_FILE_BYTES);
+    if (prot && ok.some(f => !f.type.startsWith("image/"))) {
+      toast(FILES_PROTECTED_MSG, { type: "warn", timeout: 6000 });
+      ok = ok.filter(f => f.type.startsWith("image/"));
+    }
+    if (!ok.length) return;
+    const imgs = [], others = [];
+    for (const f of ok) {
+      const data = await readAsDataURL(f);
+      if (f.type.startsWith("image/")) imgs.push(data);
+      else others.push({ id: uid(), name: f.name || "file", type: f.type || "application/octet-stream", size: f.size, data, by: userName(), at: new Date().toISOString() });
+    }
+    S.filesGen++;
+    try {
+      // Re-read the latest lists so uploads by other people are never dropped
+      const [img, fil] = await Promise.all([readImages(room), getDoc("files_" + room)]);
+      if (img.list === null) throw new UserError(IMG_LOCKED_MSG);
+      const nextImgs = [...img.list, ...imgs];
+      const nextFiles = [...parseArr(fil.content), ...others];
+      if (JSON.stringify(nextImgs).length > KEY_LIMIT_BYTES * 0.74 || JSON.stringify(nextFiles).length > KEY_LIMIT_BYTES) {
+        throw new UserError("This page is full (about 24 MB). Remove some items or use another page.");
+      }
+      const imgRaw = imgs.length ? await writeImages(room, nextImgs) : img.raw;
+      const filRaw = others.length ? JSON.stringify(nextFiles) : fil.content;
+      if (others.length) await putDoc("files_" + room, filRaw);
+      S.filesGen++;
+      if (room === S.room) { setFiles(imgRaw, nextImgs, filRaw); renderFiles(); updateCounts(); }
+      const n = imgs.length + others.length;
+      toast(`Added ${n} item${n > 1 ? "s" : ""} to Files${S.mode !== "files" ? " — open the Files tab to see them" : ""}`, {
+        type: "success",
+        action: S.mode !== "files" ? { label: "Show", fn: () => setMode("files") } : null
+      });
+    } catch (ex) { toast(ex instanceof UserError ? ex.message : "Upload failed. Check your connection.", { type: "error" }); }
+  });
+}
 
-  currentRoom = name;
-  roomModal.classList.add("hidden");
+function removeImage(src) {
+  const room = S.room;
+  return queueFiles(async () => {
+    S.filesGen++;
+    try {
+      const img = await readImages(room);
+      if (img.list === null) throw new UserError(IMG_LOCKED_MSG);
+      const idx = img.list.indexOf(src);
+      if (idx < 0) { await loadFiles(); return; }
+      img.list.splice(idx, 1);
+      const raw = await writeImages(room, img.list);
+      S.filesGen++;
+      if (room === S.room) { setFiles(raw, img.list, S.filesRaw); renderFiles(); updateCounts(); }
+      toast("Image deleted", { action: { label: "Undo", fn: () => restoreImage(room, src, idx) } });
+    } catch (ex) { toast(ex instanceof UserError ? ex.message : "Couldn't delete. Check your connection.", { type: "error" }); }
+  });
+}
+function restoreImage(room, src, idx) {
+  return queueFiles(async () => {
+    S.filesGen++;
+    try {
+      const img = await readImages(room);
+      if (img.list === null) throw new UserError(IMG_LOCKED_MSG);
+      img.list.splice(Math.min(idx, img.list.length), 0, src);
+      const raw = await writeImages(room, img.list);
+      S.filesGen++;
+      if (room === S.room) { setFiles(raw, img.list, S.filesRaw); renderFiles(); updateCounts(); }
+    } catch (ex) { toast(ex instanceof UserError ? ex.message : "Couldn't undo", { type: "error" }); }
+  });
+}
+function removeFile(id) {
+  const room = S.room;
+  return queueFiles(async () => {
+    S.filesGen++;
+    try {
+      const latest = parseArr((await getDoc("files_" + room)).content);
+      const idx = latest.findIndex(f => f.id === id);
+      if (idx < 0) { await loadFiles(); return; }
+      const [gone] = latest.splice(idx, 1);
+      const raw = JSON.stringify(latest);
+      await putDoc("files_" + room, raw);
+      S.filesGen++;
+      if (room === S.room) { setFiles(S.imagesRaw, S.imagesLocked ? null : S.images, raw); renderFiles(); updateCounts(); }
+      toast(`Deleted “${gone.name}”`, {
+        action: isProtected(room) ? null : { label: "Undo", fn: () => queueFiles(async () => {
+          const cur = parseArr((await getDoc("files_" + room)).content);
+          cur.splice(Math.min(idx, cur.length), 0, gone);
+          const r2 = JSON.stringify(cur);
+          await putDoc("files_" + room, r2);
+          if (room === S.room) { setFiles(S.imagesRaw, S.imagesLocked ? null : S.images, r2); renderFiles(); updateCounts(); }
+        }).catch(() => toast("Couldn't undo", { type: "error" })) }
+      });
+    } catch { toast("Couldn't delete. Check your connection.", { type: "error" }); }
+  });
+}
+async function clearAllFiles() {
+  if (S.imagesLocked) return toast(IMG_LOCKED_MSG, { type: "warn" });
+  if (!S.images.length && !S.files.length) return toast("There are no images or files to clear");
+  const ok = await confirmDialog({ title: "Remove all images and files?", message: `This removes ${S.images.length} image(s) and ${S.files.length} file(s) from “${S.room}” for everyone.`, okLabel: "Remove all", danger: true });
+  if (!ok) return;
+  const room = S.room, oldImgs = [...S.images], oldFil = S.filesRaw;
+  queueFiles(async () => {
+    S.filesGen++;
+    try {
+      const raw = await writeImages(room, []);
+      await putDoc("files_" + room, "[]");
+      S.filesGen++;
+      if (room === S.room) { setFiles(raw, [], "[]"); renderFiles(); updateCounts(); }
+      toast("All images and files removed", {
+        action: { label: "Undo", fn: () => queueFiles(async () => {
+          const r1 = await writeImages(room, oldImgs);
+          await putDoc("files_" + room, oldFil || "[]");
+          if (room === S.room) { setFiles(r1, oldImgs, oldFil); renderFiles(); updateCounts(); }
+        }).catch(() => toast("Couldn't undo", { type: "error" })) }
+      });
+    } catch (ex) { toast(ex instanceof UserError ? ex.message : "Couldn't clear. Check your connection.", { type: "error" }); }
+  });
+}
 
-  renderRooms();
-  setMode(mode);
+$("browseBtn").onclick = () => $("fileInput").click();
+$("fileInput").onchange = () => { const f = [...$("fileInput").files]; $("fileInput").value = ""; addFiles(f); };
 
-  showNotification("✅ New tab created");
-};
+/* Lightbox */
+let lb = null;
+function openLightbox(i) {
+  closeLightbox();
+  const img = h("img", { alt: "" });
+  const counter = h("span", {});
+  const el = h("div", { class: "lightbox", role: "dialog", "aria-label": "Image viewer" },
+    h("div", { class: "lb-top" }, counter,
+      h("div", { class: "lb-actions" },
+        h("button", { title: "Copy image", onclick: () => copyImage(S.images[lb.i]) }, "⧉"),
+        h("button", { title: "Download", onclick: () => downloadDataUrl(S.images[lb.i], `${S.room}-image-${lb.i + 1}.${extFor(mimeOf(S.images[lb.i]))}`) }, "⬇"),
+        h("button", { class: "del", title: "Delete", onclick: () => { const s = S.images[lb.i]; closeLightbox(); removeImage(s); } }, "🗑"),
+        h("button", { title: "Close (Esc)", onclick: closeLightbox }, "✕"))),
+    h("div", { class: "lb-stage" }, img,
+      h("button", { class: "lb-nav lb-prev", "aria-label": "Previous", onclick: () => stepLightbox(-1) }, "‹"),
+      h("button", { class: "lb-nav lb-next", "aria-label": "Next", onclick: () => stepLightbox(1) }, "›")));
+  el.addEventListener("click", e => { if (e.target.classList.contains("lb-stage")) closeLightbox(); });
+  document.body.append(el);
+  lb = { el, img, counter, i };
+  showLightbox();
+}
+function showLightbox() {
+  if (!lb || !S.images.length) return closeLightbox();
+  lb.i = (lb.i + S.images.length) % S.images.length;
+  lb.img.src = S.images[lb.i];
+  lb.counter.textContent = `${lb.i + 1} / ${S.images.length} · ${fmtBytes(dataUrlBytes(S.images[lb.i]))}`;
+  lb.el.querySelectorAll(".lb-nav").forEach(b => b.classList.toggle("hidden", S.images.length < 2));
+}
+function stepLightbox(d) { if (lb) { lb.i += d; showLightbox(); } }
+function closeLightbox() { lb?.el.remove(); lb = null; }
+
+/* Paste & drag-drop anywhere */
+document.addEventListener("paste", e => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (!files.length || !S.room || modals.length) return;
+  const text = e.clipboardData.getData("text/plain");
+  if (e.target === editor && text) return;            // normal text paste (Office apps also attach an image)
+  if (isTyping(e.target) && e.target !== editor) return;
+  e.preventDefault();
+  addFiles(files);
+});
+let dragDepth = 0;
+const isFileDrag = e => !S.drag && [...(e.dataTransfer?.types || [])].includes("Files");
+const mainEl = document.querySelector(".main");
+mainEl.addEventListener("dragenter", e => { if (!isFileDrag(e)) return; e.preventDefault(); dragDepth++; $("dropOverlay").classList.remove("hidden"); $("dropzone").classList.add("drag"); });
+mainEl.addEventListener("dragover", e => { if (isFileDrag(e)) e.preventDefault(); });
+mainEl.addEventListener("dragleave", e => { if (!isFileDrag(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $("dropOverlay").classList.add("hidden"); $("dropzone").classList.remove("drag"); } });
+mainEl.addEventListener("drop", e => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $("dropOverlay").classList.add("hidden"); $("dropzone").classList.remove("drag");
+  addFiles(e.dataTransfer.files);
+});
 
 /* =========================================================
-   INIT ✅ FIXED
+   RENDERING THE PAGE CHROME
+========================================================= */
+function renderPageHead() {
+  const room = S.room;
+  $("pageTitle").textContent = room || "…";
+  document.title = room ? `${room} · Shared Paste` : "Shared Paste 1.0";
+  const path = room ? pathOfPage(room) : [];
+  $("crumbs").textContent = ["Pages", ...path].join("  ›  ");
+  const badges = [];
+  if (room && (isProtected(room) || S.encrypted)) {
+    const via = chainFor(room).map(e => e.folder ? `folder “${e.name}”` : "its own password").join(" + ");
+    badges.push(h("span", { class: "badge enc", title: via ? `Protected by ${via}` : "Encrypted" }, S.locked ? "🔒 Locked" : "🔓 Protected"));
+  }
+  const exp = room && S.meta[room]?.expiresAt;
+  if (exp) badges.push(h("span", { class: "badge exp", title: new Date(exp).toLocaleString() }, `⏳ Clears in ${timeLeft(exp)}`));
+  $("badges").replaceChildren(...badges);
+}
+function updateViews() {
+  const m = S.mode;
+  document.querySelectorAll(".seg button").forEach(b => b.classList.toggle("active", b.dataset.mode === m));
+  document.querySelectorAll(".seg button").forEach(b => b.setAttribute("aria-selected", b.dataset.mode === m));
+  $("viewText").classList.toggle("hidden", m !== "text");
+  $("viewPreview").classList.toggle("hidden", m !== "preview");
+  $("viewFiles").classList.toggle("hidden", m !== "files");
+  $("lockScreen").classList.toggle("hidden", !(S.locked && m !== "files"));
+  if (S.locked) renderLockScreen();
+  if (m === "files" && !S.loading) hideState();
+  const textish = m !== "files";
+  $("copyBtn").classList.toggle("hidden", !textish);
+  $("saveBtn").classList.toggle("hidden", !textish);
+  $("copyBtn").disabled = S.locked;
+  const prot = !!S.room && isProtected(S.room);
+  const lock = $("lockBtn");
+  lock.classList.toggle("lock-on", prot);
+  lock.querySelector("span").textContent = S.locked ? "Unlock" : prot ? "Protected" : "Lock";
+  lock.title = S.locked ? "Enter the password" : "Password settings for this page";
+}
+function updateCounts() {
+  if (S.mode === "files") {
+    $("counts").textContent = S.filesLoaded ? `${S.images.length + S.files.length} item(s)` : "";
+    return;
+  }
+  const v = editor.value;
+  const words = v.trim() ? v.trim().split(/\s+/).length : 0;
+  const lines = v ? v.split("\n").length : 0;
+  $("counts").textContent = S.locked ? "" : `${v.length.toLocaleString()} chars · ${words.toLocaleString()} words · ${lines.toLocaleString()} lines`;
+}
+function setSaveState(s) { S.saveState = s; updateStatus(); }
+function updateStatus() {
+  let s = "saved", label = "Saved";
+  if (!S.room || S.loading) { s = "saving"; label = "Loading…"; }
+  else if (S.locked) { s = "locked"; label = "Locked"; }
+  else if (S.saveState === "saving") { s = "saving"; label = "Saving…"; }
+  else if (S.remoteRaw !== null) { s = "conflict"; label = "Edit conflict"; }
+  else if (S.saveState === "error" && isDirty()) { s = S.online ? "error" : "offline"; label = S.online ? "Not saved — retrying" : "Offline — kept on this device"; }
+  else if (isDirty()) { s = "dirty"; label = "Unsaved changes"; }
+  const el = $("saveState");
+  el.dataset.s = s;
+  el.lastElementChild.textContent = label;
+  $("lastEdit").textContent = S.serverAt ? `Last edited by ${S.serverBy || "someone"} · ${timeAgo(S.serverAt)}` : (S.room && !S.loading ? "Not edited yet" : "");
+  $("lastEdit").title = S.serverAt ? new Date(S.serverAt).toLocaleString() : "";
+}
+function setOnline(on) {
+  if (S.online === on) return;
+  S.online = on;
+  $("netPill").classList.toggle("hidden", on);
+  if (on && isDirty() && S.remoteRaw === null) save({ silent: true });
+  updateStatus();
+}
+function renderAll() {
+  renderPageHead(); updateViews(); updateCounts(); updateStatus();
+  if (S.mode === "preview") renderPreview();
+  renderTree();
+}
+
+async function setMode(m) {
+  if (m === S.mode) return;
+  S.mode = m;
+  lsSet(NS + "mode", m);
+  updateViews(); updateCounts();
+  if (m === "preview") renderPreview();
+  if (m === "files") { if (!S.filesLoaded && !S.filesLoading) await loadFiles(); }
+  else {
+    if (S.loading) showState("loading", "Loading page…");
+    if (m === "text" && !S.locked) editor.focus();
+    refreshText();
+  }
+}
+
+/* =========================================================
+   EDITOR EVENTS
+========================================================= */
+function onEditorInput() {
+  if (!canEdit()) return;
+  saveDraft();
+  updateStatus(); updateCounts();
+  scheduleSave();
+}
+editor.addEventListener("input", onEditorInput);
+editor.addEventListener("keydown", e => {
+  // Tab inserts spaces inside the editor; Esc then Tab moves focus as usual
+  if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !editor.dataset.tabout) {
+    e.preventDefault();
+    document.execCommand("insertText", false, "  ");
+  }
+  if (e.key === "Escape") { editor.dataset.tabout = "1"; setTimeout(() => delete editor.dataset.tabout, 2000); }
+});
+
+async function copyAll() {
+  if (S.locked) return;
+  if (!editor.value) return toast("Nothing to copy");
+  if (await copyText(editor.value)) {
+    toast("Copied to clipboard", { type: "success", timeout: 1800 });
+    const span = $("copyBtn").querySelector("span"); span.textContent = "Copied ✓";
+    setTimeout(() => (span.textContent = "Copy"), 1500);
+  } else toast("Copy failed", { type: "error" });
+}
+async function clearText() {
+  if (!canEdit() || !editor.value) return toast("The page is already empty");
+  const ok = await confirmDialog({ title: "Clear this page for everyone?", message: "You can undo right after, or restore the text from History later.", okLabel: "Clear page", danger: true });
+  if (!ok) return;
+  const before = editor.value;
+  editor.value = "";
+  onEditorInput();
+  if (await save({ force: true, reason: "clear" })) {
+    renderAll();
+    toast("Page cleared", { action: { label: "Undo", fn: async () => { editor.value = before; await save({ force: true, reason: "restore" }); renderAll(); } } });
+  }
+}
+function downloadTxt() {
+  if (S.locked) return;
+  const blob = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
+  const href = URL.createObjectURL(blob);
+  const a = h("a", { href, download: `${S.room.replace(/[\\/:*?"<>|]/g, "_")}.txt` });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 4000);
+}
+async function reloadFromServer() {
+  if (isDirty() && !(await confirmDialog({ title: "Discard unsaved edits?", message: "Reloading replaces your unsaved edits with the latest saved version.", okLabel: "Discard and reload", danger: true }))) return;
+  clearDraft(S.room);
+  S.remoteRaw = null; clearBanner("conflict");
+  await loadText(S.seq);
+  if (S.mode === "files") await loadFiles(S.seq);
+  toast("Reloaded", { timeout: 1500 });
+}
+function moreMenu() {
+  const files = S.mode === "files";
+  showMenu($("moreBtn"), [
+    { icon: "✎", text: "Rename page…", fn: () => renamePage(S.room) },
+    { icon: "📁", text: "Move to folder…", fn: () => moveDialog("page", S.room) },
+    { icon: "⏳", text: S.meta[S.room]?.expiresAt ? `Auto-clear (in ${timeLeft(S.meta[S.room].expiresAt)})…` : "Auto-clear…", fn: () => expiryDialog(S.room) },
+    { sep: true },
+    { icon: "⬇", text: "Download as .txt", disabled: S.locked || files, fn: downloadTxt },
+    { icon: "⟳", text: "Reload from server", fn: reloadFromServer },
+    { sep: true },
+    files
+      ? { icon: "🧹", text: "Remove all images & files", danger: true, fn: clearAllFiles }
+      : { icon: "🧹", text: "Clear page text", danger: true, disabled: S.locked, fn: clearText },
+    { icon: "🗑", text: "Delete page", danger: true, disabled: S.rooms.length <= 1, fn: () => deletePage(S.room) }
+  ]);
+}
+
+/* =========================================================
+   SHARE
+========================================================= */
+function openShare() {
+  const url = shareUrl(S.room);
+  const input = h("input", { class: "input", value: url, readOnly: true, onfocus: e => e.target.select() });
+  const qr = h("div", { class: "qr" }, "Making QR code…");
+  const local = location.protocol === "file:";
+  openModal({
+    title: `Share “${S.room}”`,
+    body: h("div", {},
+      local ? h("div", { class: "note warn" }, "This app is opened from a file on this computer, so the link only works here. Host index.html on a website (for example GitHub Pages or Cloudflare Pages) to share links with others.") : null,
+      h("div", { class: "share-link" }, input,
+        h("button", { class: "btn primary", onclick: async () => { await copyText(url); toast("Link copied", { type: "success" }); } }, "Copy link")),
+      qr,
+      h("p", { class: "muted-p", style: "text-align:center;margin-top:10px;font-size:12px" }, "Scan with a phone camera to open this page."),
+      S.encrypted ? h("div", { class: "note", style: "margin-top:12px" }, "🔒 This page is encrypted — people will also need the password.") : null)
+  });
+  (async () => {
+    try {
+      if (!window.qrcode) await loadScript(QR_LIB);
+      const q = window.qrcode(0, "M");
+      q.addData(url); q.make();
+      qr.innerHTML = q.createSvgTag(4, 0);
+    } catch { qr.textContent = "The QR code needs an internet connection to load."; }
+  })();
+}
+
+/* =========================================================
+   COMMAND PALETTE  (Ctrl+K)
+========================================================= */
+async function searchContents(q, onProgress) {
+  const now = Date.now();
+  const rooms = S.rooms.filter(r => !chainLocked(r));     // locked pages are never searched
+  const results = [];
+  let done = 0;
+  const work = rooms.map(room => async () => {
+    let text;
+    if (room === S.room && !S.locked) text = editor.value;
+    else {
+      const c = S.contentCache.get(room);
+      if (c && now - c.t < 60000) text = c.v;
+      else {
+        try { text = await decodeContent((await getDoc(room)).content); S.contentCache.set(room, { v: text, t: Date.now() }); }
+        catch { text = ""; }
+      }
+    }
+    done++; onProgress?.(done, rooms.length);
+    if (!text) return;
+    const idx = text.toLowerCase().indexOf(q);
+    if (idx < 0) return;
+    const start = Math.max(0, idx - 40);
+    const snip = (start ? "…" : "") + text.slice(start, idx) + "\u0001" + text.slice(idx, idx + q.length) + "\u0002" + text.slice(idx + q.length, idx + q.length + 60);
+    results.push({ room, snip: snip.replace(/\s+/g, " ") });
+  });
+  // 4 requests at a time
+  const queue = [...work];
+  await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) await queue.shift()(); }));
+  return results.sort((a, b) => rooms.indexOf(a.room) - rooms.indexOf(b.room));
+}
+function selectInEditor(q) {
+  const idx = editor.value.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return;
+  editor.focus();
+  editor.setSelectionRange(idx, idx + q.length);
+  const lineH = parseFloat(getComputedStyle(editor).lineHeight) || 22;
+  const line = editor.value.slice(0, idx).split("\n").length - 1;
+  editor.scrollTop = Math.max(0, line * lineH - editor.clientHeight / 3);
+}
+function openPalette() {
+  if (modals.length) return;
+  const input = h("input", { class: "input palette-input", placeholder: "Search pages, text inside pages, or commands…", autofocus: true, "aria-label": "Search" });
+  const deep = h("input", { type: "checkbox", checked: lsGet(NS + "deep-search") !== "0" });
+  const list = h("div", { class: "palette-list", role: "listbox" });
+  const m = openModal({
+    title: "Search", top: true, size: "palette",
+    body: h("div", {}, input,
+      h("div", { class: "palette-opts" },
+        h("label", { class: "check" }, deep, h("span", {}, "Also search text inside pages")),
+        h("span", {}, h("kbd", {}, "↑↓"), " move  ", h("kbd", {}, "Enter"), " open"))
+      , list)
+  });
+  const actions = [
+    { icon: "＋", label: "New page", run: () => createItem("page") },
+    { icon: "📁", label: "New folder", run: () => createItem("folder") },
+    { icon: "✏️", label: "Edit mode", run: () => setMode("text") },
+    { icon: "👁", label: "Preview mode", run: () => setMode("preview") },
+    { icon: "🖼", label: "Images & files", run: () => setMode("files") },
+    { icon: "🕘", label: "Version history", run: openHistory },
+    { icon: "🔗", label: "Share this page / QR code", run: openShare },
+    { icon: "🔒", label: "Lock / encrypt this page", run: openLockDialog },
+    { icon: "⏳", label: "Auto-clear this page", run: () => expiryDialog() },
+    { icon: "🌓", label: "Switch light / dark theme", run: toggleTheme },
+    { icon: "✎", label: "Change display name", run: () => changeName() },
+    { icon: "⌨", label: "Keyboard shortcuts", run: openShortcuts }
+  ];
+  let items = [], active = 0, seq = 0, deepRows = [], deepState = "";
+  function render() {
+    const q = input.value.trim().toLowerCase();
+    const pages = S.rooms.filter(r => !hiddenPage(r) && (!q || r.toLowerCase().includes(q)))
+      .slice(0, q ? 20 : 8)
+      .map(r => ({ group: q ? "Pages" : "Jump to", icon: r === S.room ? "📍" : "📄", label: r, hint: pathOfPage(r).join(" › "), run: () => openRoom(r) }));
+    const acts = actions.filter(a => !q || a.label.toLowerCase().includes(q)).slice(0, q ? 8 : 5).map(a => ({ ...a, group: "Actions" }));
+    items = [...pages, ...deepRows, ...acts];
+    active = Math.min(active, Math.max(0, items.length - 1));
+    list.replaceChildren();
+    let lastGroup = null;
+    items.forEach((it, i) => {
+      if (it.group !== lastGroup) { list.append(h("div", { class: "p-group" }, it.group)); lastGroup = it.group; }
+      const row = h("div", { class: `p-item ${i === active ? "active" : ""}`, role: "option", "aria-selected": String(i === active) },
+        h("span", { class: "p-ico" }, it.icon),
+        h("div", { class: "p-main" }, h("div", { class: "p-label" }, it.label),
+          it.snipHtml ? h("div", { class: "p-snip", html: it.snipHtml }) : null),
+        it.hint ? h("span", { class: "p-hint" }, it.hint) : null);
+      row.addEventListener("mousemove", () => { if (active !== i) { active = i; highlightActive(); } });
+      row.addEventListener("click", () => choose(i));
+      list.append(row);
+    });
+    if (deepState) list.append(h("div", { class: "p-empty" }, deepState));
+    if (!items.length && !deepState) list.append(h("div", { class: "p-empty" }, "No matches."));
+  }
+  function highlightActive() {
+    list.querySelectorAll(".p-item").forEach((el, i) => {
+      el.classList.toggle("active", i === active);
+      el.setAttribute("aria-selected", String(i === active));
+      if (i === active) el.scrollIntoView({ block: "nearest" });
+    });
+  }
+  function choose(i) {
+    const it = items[i];
+    if (!it) return;
+    m.close();
+    closeSidebar();
+    it.run();
+  }
+  let t;
+  async function update() {
+    const q = input.value.trim().toLowerCase();
+    const my = ++seq;
+    deepRows = [];
+    deepState = "";
+    active = 0;
+    render();
+    if (!deep.checked || q.length < 2) return;
+    deepState = "Searching inside pages…";
+    render();
+    const res = await searchContents(q, (d, n) => { if (my === seq) { deepState = `Searching inside pages… ${d}/${n}`; } });
+    if (my !== seq) return;
+    deepState = res.length ? "" : "No text matches inside pages.";
+    deepRows = res.slice(0, 15).map(r => ({
+      group: "Text matches", icon: "🔎", label: r.room,
+      snipHtml: escapeHtml(r.snip).replace("\u0001", "<mark>").replace("\u0002", "</mark>"),
+      run: async () => { await openRoom(r.room); if (S.mode !== "text") await setMode("text"); selectInEditor(q); }
+    }));
+    render();
+  }
+  input.addEventListener("input", () => { clearTimeout(t); t = setTimeout(update, 220); render(); });
+  deep.addEventListener("change", () => { lsSet(NS + "deep-search", deep.checked ? "1" : "0"); update(); input.focus(); });
+  input.addEventListener("keydown", e => {
+    if (e.key === "ArrowDown") { e.preventDefault(); active = Math.min(items.length - 1, active + 1); highlightActive(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); active = Math.max(0, active - 1); highlightActive(); }
+    else if (e.key === "Enter") { e.preventDefault(); choose(active); }
+  });
+  render();
+}
+
+/* =========================================================
+   SHORTCUTS
+========================================================= */
+function openShortcuts() {
+  const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+  const rows = [
+    ["Search pages, text & commands", `${mod} K`], ["Save now", `${mod} S`], ["New page", "Alt N"],
+    ["Edit / Preview / Files", "Alt 1 · 2 · 3"], ["Insert 2 spaces in the editor", "Tab"],
+    ["Leave the editor with the keyboard", "Esc, then Tab"], ["Paste an image into Files", `${mod} V`],
+    ["Previous / next image in viewer", "← →"], ["Close dialogs and menus", "Esc"], ["Show this list", "?"]
+  ];
+  openModal({
+    title: "Keyboard shortcuts",
+    body: h("table", { class: "keys" }, rows.map(([a, k]) => h("tr", {}, h("td", {}, a), h("td", {}, h("kbd", {}, k)))))
+  });
+}
+
+/* =========================================================
+   GLOBAL KEYS & WIRING
+========================================================= */
+document.addEventListener("keydown", e => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (e.key === "Escape") {
+    if (!menuEl.classList.contains("hidden")) { closeMenu(); return; }
+    if (lb) { closeLightbox(); return; }
+    if (modals.length) { const top = modals[modals.length - 1]; if (top.dismissable) top.close(); return; }
+    if (S.selecting) { setSelecting(false); return; }
+    closeSidebar();
+    return;
+  }
+  if (mod && e.code === "KeyS") { e.preventDefault(); if (!modals.length) manualSave(); return; }
+  if (lb) {
+    if (e.key === "ArrowLeft") stepLightbox(-1);
+    if (e.key === "ArrowRight") stepLightbox(1);
+    return;
+  }
+  if (modals.length) return;
+  if (mod && e.code === "KeyK") { e.preventDefault(); openPalette(); }
+  else if (e.altKey && !mod && ["Digit1", "Digit2", "Digit3"].includes(e.code)) { e.preventDefault(); setMode(["text", "preview", "files"][+e.code.slice(-1) - 1]); }
+  else if (e.altKey && !mod && e.code === "KeyN") { e.preventDefault(); createItem("page"); }
+  else if (e.key === "?" && !isTyping(e.target)) { e.preventDefault(); openShortcuts(); }
+});
+
+document.querySelectorAll(".seg button").forEach(b => (b.onclick = () => setMode(b.dataset.mode)));
+$("themeBtn").onclick = toggleTheme;
+$("userBtn").onclick = userMenu;
+$("searchBtn").onclick = openPalette;
+$("menuBtn").onclick = () => $("sidebar").classList.contains("open") ? closeSidebar() : openSidebar();
+$("backdrop").onclick = closeSidebar;
+$("newPageBtn").onclick = () => createItem("page");
+$("newFolderBtn").onclick = () => createItem("folder");
+$("selectBtn").onclick = () => setSelecting(!S.selecting);
+$("bulkDoneBtn").onclick = () => setSelecting(false);
+$("bulkAllBtn").onclick = selectAllVisible;
+$("bulkMoveBtn").onclick = bulkMove;
+$("bulkDeleteBtn").onclick = bulkDelete;
+$("shortcutsBtn").onclick = $("helpBtn").onclick = openShortcuts;
+$("reloadTreeBtn").onclick = async () => { S.treeSig = ""; await refreshTree(); toast("Page list refreshed", { timeout: 1500 }); };
+$("treeFilter").addEventListener("input", renderTree);
+$("treeFilter").addEventListener("keydown", e => {
+  if (e.key === "Enter") { const first = $("tree").querySelector(".tree-row.page"); first?.click(); }
+});
+$("copyBtn").onclick = copyAll;
+$("saveBtn").onclick = manualSave;
+$("shareBtn").onclick = openShare;
+$("historyBtn").onclick = openHistory;
+$("lockBtn").onclick = openLockDialog;
+$("moreBtn").onclick = moreMenu;
+$("pageTitle").addEventListener("dblclick", () => S.room && renamePage(S.room));
+addDropTarget($("rootDrop"), null);
+
+addEventListener("online", () => { setOnline(true); kick(); });
+addEventListener("offline", () => setOnline(false));
+addEventListener("beforeunload", e => { if (isDirty()) { saveDraft(); e.preventDefault(); e.returnValue = ""; } });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) kick(); });
+
+/* =========================================================
+   POLLING  (3 s while visible, 30 s while hidden)
+========================================================= */
+async function tickOnce() {
+  if (S.ticking || !S.room) return;
+  S.ticking = true;
+  try {
+    S.tickN++;
+    const hidden = document.hidden;
+    if (S.tickN % (hidden ? 4 : 10) === 0) await refreshTree();
+    if (S.mode === "files") { if (S.tickN % (hidden ? 1 : 5) === 0) await refreshFiles(); }
+    else await refreshText();
+    if (S.tickN % 10 === 0) { updateStatus(); renderPageHead(); }
+  } finally { S.ticking = false; }
+}
+function schedule(ms) {
+  clearTimeout(S.tick);
+  S.tick = setTimeout(async () => { await tickOnce(); schedule(document.hidden ? POLL_HIDDEN : POLL_VISIBLE); }, ms);
+}
+const kick = () => schedule(0);
+
+/* =========================================================
+   INIT
 ========================================================= */
 (async function init() {
-  const rooms = await loadRoomsFromServer();
+  renderTheme();
+  renderUser();
+  if (MOCK) { mockSeed(); $("mockTag").classList.remove("hidden"); }
+  const savedMode = lsGet(NS + "mode");
+  if (["text", "preview", "files"].includes(savedMode)) S.mode = savedMode;
+  updateViews();
 
-  textRooms = [...rooms];
-  imageRooms = [...rooms];
+  let rooms, layoutDoc;
+  try {
+    [rooms, layoutDoc] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY)]);
+  } catch {
+    $("pageTitle").textContent = "Offline";
+    setOnline(false);
+    showState("error", "Couldn't reach the server. Check your connection.", () => location.reload());
+    return;
+  }
+  S.meta = await getJSON(META_KEY, {}).catch(() => ({})) || {};
+  S.locks = await getLocks().catch(() => ({}));
+  if (typeof S.meta !== "object" || Array.isArray(S.meta)) S.meta = {};
+  S.rooms = rooms.length ? rooms : ["default"];
+  S.layout = reconcileLayout(parseJSON(layoutDoc.content, []), S.rooms);
+  S.treeSig = JSON.stringify([S.rooms, S.layout]);
+  renderTree();
 
-  setMode("text");
+  const wanted = PARAMS.get("page") || PARAMS.get("room");
+  const last = lsGet(NS + "last-room");
+  const start = S.rooms.includes(wanted) ? wanted : S.rooms.includes(last) ? last : S.rooms[0];
+  if (wanted && wanted !== start) toast(`Page “${wanted}” doesn't exist`, { type: "warn" });
+  await openRoom(start);
+  sweepExpired();
+  schedule(POLL_VISIBLE);
+
+  if (!lsGet("username") && !lsGet(NS + "name-asked")) setTimeout(() => changeName(true), 600);
 })();

@@ -1,91 +1,170 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
-  <meta charset="UTF-8" />
-  <title>Shared Paste</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <link rel="stylesheet" href="styles.css" />
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Shared Paste 1.0</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📋</text></svg>" />
+<script>
+  // Apply the saved theme before first paint so the page never flashes
+  document.documentElement.dataset.theme = localStorage.getItem("theme") === "light" ? "light" : "dark";
+  document.documentElement.dataset.font = localStorage.getItem("sp-font") === "sans" ? "sans" : "mono";
+</script>
+<link rel="stylesheet" href="styles.css" />
 </head>
+<body>
+<div class="app">
 
-<body class="no-theme-transition">
+  <!-- ================= TOP BAR ================= -->
+  <header class="topbar">
+    <button class="icon-btn only-mobile" id="menuBtn" aria-label="Show pages">☰</button>
+    <div class="brand">
+      <span class="logo">⧉</span>
+      <span class="brand-text">Shared Paste <small>1.0</small></span>
+      <span class="tag hidden" id="mockTag" title="Data is kept in this browser only, not on the server">Mock data</span>
+    </div>
+    <button class="search-trigger" id="searchBtn" aria-label="Search pages and text">
+      <span>🔍</span><span class="grow">Search pages, text or commands…</span><kbd>Ctrl K</kbd>
+    </button>
+    <div class="top-right">
+      <span class="net-pill hidden" id="netPill">● Offline</span>
+      <button class="user-chip" id="userBtn" aria-label="Your settings">
+        <span class="avatar" id="avatar">U</span>
+        <span class="uname" id="userName">User</span>
+        <span class="caret" aria-hidden="true">▾</span>
+      </button>
+      <button class="icon-btn" id="themeBtn" title="Switch light / dark theme" aria-label="Switch theme">🌙</button>
+    </div>
+  </header>
 
-  <div class="app">
+  <div class="layout">
 
-    <!-- TOP BAR -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="rooms-container collapsed" id="roomsContainer">
-          <div class="rooms" id="roomPills"></div>
+    <!-- ================= SIDEBAR ================= -->
+    <aside class="sidebar" id="sidebar" aria-label="Pages">
+      <div class="side-head">
+        <span class="side-title">Pages <span class="count" id="pageCount">0</span></span>
+        <div class="side-actions">
+          <button class="btn sm" id="newPageBtn" title="New page (Alt+N)">＋ Page</button>
+          <button class="btn sm ghost" id="newFolderBtn" title="New folder">＋ Folder</button>
+          <button class="btn sm ghost icon" id="selectBtn" title="Select several pages to move or delete" aria-label="Select pages" aria-pressed="false">☑</button>
+        </div>
+      </div>
+      <div class="side-filter"><input class="input" id="treeFilter" type="search" placeholder="Filter pages…" aria-label="Filter pages" /></div>
+      <div class="bulk-bar hidden" id="bulkBar" role="toolbar" aria-label="Selected pages">
+        <span class="bulk-count" id="bulkCount">0 selected</span>
+        <button class="btn sm ghost" id="bulkAllBtn">Select all</button>
+        <button class="btn sm" id="bulkMoveBtn" disabled>📁 Move…</button>
+        <button class="btn sm danger" id="bulkDeleteBtn" disabled>🗑 Delete</button>
+        <button class="btn sm ghost" id="bulkDoneBtn" title="Stop selecting (Esc)">Done</button>
+      </div>
+      <div class="root-drop hidden" id="rootDrop">Drop here to move to top level</div>
+      <nav class="tree" id="tree"></nav>
+      <div class="side-foot">
+        <button class="link-btn" id="shortcutsBtn">⌨ Shortcuts</button>
+        <button class="link-btn" id="reloadTreeBtn" title="Reload the page list">⟳ Refresh list</button>
+      </div>
+    </aside>
+    <div class="backdrop hidden" id="backdrop"></div>
+
+    <!-- ================= MAIN ================= -->
+    <main class="main">
+      <div class="page-head">
+        <div class="page-title-wrap">
+          <div class="crumbs" id="crumbs"></div>
+          <div class="title-row">
+            <h1 class="page-title" id="pageTitle" title="Double-click to rename">Loading…</h1>
+            <span id="badges" style="display:flex;gap:6px"></span>
+          </div>
+        </div>
+        <div class="toolbar">
+          <div class="seg" role="tablist" aria-label="View">
+            <button data-mode="text" class="active" role="tab" title="Edit (Alt+1)">✏️ <span>Edit</span></button>
+            <button data-mode="preview" role="tab" title="Formatted preview (Alt+2)">👁 <span>Preview</span></button>
+            <button data-mode="files" role="tab" title="Images & files (Alt+3)">🖼 <span>Files</span> <span class="seg-count" id="filesCount"></span></button>
+          </div>
+          <div class="tool-btns">
+            <button class="btn ghost" id="copyBtn" title="Copy all text">⧉ <span>Copy</span></button>
+            <button class="btn ghost" id="shareBtn" title="Share link & QR code">🔗 <span>Share</span></button>
+            <button class="btn ghost" id="historyBtn" title="Version history">🕘 <span>History</span></button>
+            <button class="btn ghost" id="lockBtn" title="Encrypt this page with a password">🔒 <span>Lock</span></button>
+            <button class="btn ghost icon" id="moreBtn" title="More actions" aria-label="More actions">⋯</button>
+            <button class="btn primary" id="saveBtn" title="Save (Ctrl+S)">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="banners" id="banners"></div>
+
+      <section class="content" id="content">
+        <div class="view" id="viewText">
+          <textarea id="editor" spellcheck="false" aria-label="Page text"
+            placeholder="Paste or type here…  Markdown works in Preview. Paste an image to add it to Files."></textarea>
+        </div>
+        <div class="view hidden" id="viewPreview"><article class="md" id="preview"></article></div>
+        <div class="view hidden" id="viewFiles">
+          <div class="files-wrap">
+            <div class="dropzone" id="dropzone">
+              <div class="dz-icon">📤</div>
+              <div class="dz-text">
+                <strong>Drop files here, or paste with Ctrl+V</strong>
+                <span>Images and other files, up to 2 MB each. Select several at once.</span>
+              </div>
+              <button class="btn primary" id="browseBtn">Browse…</button>
+              <input type="file" id="fileInput" multiple hidden />
+            </div>
+            <div class="files-meta">
+              <span id="storageText"></span>
+              <div class="meter" id="meter"><i style="width:0"></i></div>
+            </div>
+            <div id="filesBody"></div>
+          </div>
         </div>
 
-        <button id="addPageBtn" class="pill add-page">＋ Add page</button>
-        <button id="togglePagesBtn" class="more-btn hidden">More</button>
-      </div>
+        <div class="overlay-screen hidden" id="lockScreen">
+          <div class="screen-card">
+            <div class="screen-icon">🔒</div>
+            <h3 id="lockTitle">This page is encrypted</h3>
+            <p id="lockText">Enter its password to read and edit it. The password stays on this device and is never sent to the server.</p>
+            <form class="unlock-row" id="unlockForm">
+              <input class="input" type="password" id="unlockInput" placeholder="Password" autocomplete="off" aria-label="Password" />
+              <button class="btn primary" type="submit">Unlock</button>
+            </form>
+            <div class="field-error hidden" id="unlockError">Wrong password. Try again.</div>
+            <div id="lockExtra" style="margin-top:12px;font-size:12.5px"></div>
+          </div>
+        </div>
 
-      <div class="topbar-right">
-		<div class="mode-switch">
-		  <button id="textModeBtn" class="pill active">Text</button>
-		  <button id="imageModeBtn" class="pill">Images</button>
-		</div>
-        <button id="themeToggle" class="icon-btn">🌙</button>
-      </div>
-    </header>
+        <div class="overlay-screen" id="stateScreen">
+          <div class="screen-card"><div class="spinner"></div><p>Loading…</p></div>
+        </div>
 
-    <!-- EDITOR -->
-    <div class="editor full">
+        <div class="drop-overlay hidden" id="dropOverlay">Drop to add to this page</div>
+      </section>
 
-		<!-- TEXT MODE -->
-		<textarea id="pasteBox" placeholder="Paste or type here…"></textarea>
-		
-		<!-- IMAGE MODE -->	  
-		<div class="image-mode hidden" id="imageMode">
-			<div class="upload-box">
-				<input type="file" id="imageInput" accept="image/*" />
-				<p>Upload or drag image here</p>
-			</div>
-			<div class="image-gallery" id="imageGallery"></div>
-		</div>
-
-      <!-- Update available -->
-      <button id="updateBtn" class="update-btn hidden">
-        🔄 Update available
-      </button>
-
-      <!-- Manual refresh -->
-      <button id="refreshBtn" class="refresh-btn">
-        ⟳ Refresh
-      </button>
-
-    </div>
-
-    <!-- ACTIONS -->
-    <div class="actions">
-      <button id="saveBtn" class="primary">Save</button>
-      <button id="copyBtn" class="secondary">Copy</button>
-      <button id="clearBtn" class="secondary danger">Clear</button>
-      <span class="status" id="timestamp"></span>
-    </div>
+      <footer class="statusbar">
+        <span class="save-state" id="saveState" data-s="saved"><i></i><span>Saved</span></span>
+        <span aria-hidden="true">·</span>
+        <span id="lastEdit"></span>
+        <span class="grow"></span>
+        <span id="counts"></span>
+        <button class="status-help" id="helpBtn" title="Keyboard shortcuts">?</button>
+      </footer>
+    </main>
   </div>
+</div>
 
-  <!-- MODAL -->
-  <div class="modal hidden" id="roomModal">
-    <div class="modal-content">
-      <button class="modal-close" id="closeModalBtn">×</button>
-      <h3>Add new page</h3>
-
-      <input id="roomNameInput" type="text" placeholder="Enter page / room name" />
-
-      <div class="helper-text error hidden" id="roomError">
-        A page with this name already exists
-      </div>
-
-      <div class="modal-actions">
-        <button id="cancelModal" class="secondary">Cancel</button>
-        <button id="createRoomBtn" class="primary">Create</button>
-      </div>
-    </div>
+<div class="busy hidden" id="busy" role="alertdialog" aria-live="assertive" aria-busy="true" aria-labelledby="busyText">
+  <div class="busy-card">
+    <div class="spinner"></div>
+    <div class="busy-text" id="busyText">Please wait…</div>
+    <div class="busy-detail" id="busyDetail"></div>
+    <div class="busy-sub">Please wait — don't close or refresh this page.</div>
   </div>
+</div>
+<div id="modalRoot"></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<div class="menu hidden" id="menu" role="menu"></div>
 
-  <script src="app.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
