@@ -463,7 +463,8 @@ function userMenu() {
     { icon: "🛡", text: "Master recovery password…", fn: () => masterDialog() },
     { icon: "🔐", text: "Lock everything now", disabled: keyCache.size === 0, fn: lockEverything },
     { sep: true },
-    { icon: "⌨", text: "Keyboard shortcuts", fn: openShortcuts }
+    { icon: "⌨", text: "Keyboard shortcuts", fn: openShortcuts },
+    { icon: "ℹ", text: "About", fn: openAbout }
   ]);
 }
 
@@ -1279,8 +1280,18 @@ function checkName(name, ctx, except) {
     throw new UserError("Names can't start with image_, files_, history_ or __");
   }
   const exceptLow = (except || "").toLowerCase();
-  const taken = [...ctx.rooms, ...allFolderNames(ctx.tree)].map(n => n.toLowerCase()).filter(n => n !== exceptLow);
-  if (taken.includes(low)) throw new UserError("That name is already used");
+  if (low === exceptLow) return;
+  // Names are unique across the whole app (capital letters ignored). Say exactly what's using it,
+  // because a page inside a locked folder isn't shown in the sidebar.
+  const folder = allFolderNames(ctx.tree).find(n => n.toLowerCase() === low);
+  if (folder) throw new UserError(`There's already a folder called “${folder}”. Pick a different name.`);
+  const page = ctx.rooms.find(n => n.toLowerCase() === low);
+  if (page) {
+    const path = locate(ctx.tree, isPage(page))?.path || [];
+    const where = path.length ? `in “${path.join(" › ")}”` : "at the top level";
+    const hidden = path.some(n => folderClosed(n)) ? " (inside a locked folder, so it isn't shown)" : "";
+    throw new UserError(`There's already a page called “${page}” ${where}${hidden}. Pick a different name.`);
+  }
 }
 function renameKey(map, from, to) {
   if (!hasOwn(map, from) || from === to) return map;
@@ -3738,6 +3749,88 @@ function openPalette() {
 /* =========================================================
    SHORTCUTS
 ========================================================= */
+/* =========================================================
+   ABOUT  (name menu → About)
+   The version comes from the ?v= on app.js in index.html, so it's always the code
+   actually running. "Last published" is the latest change on GitHub, which
+   Cloudflare publishes to the live site a minute or two later.
+========================================================= */
+const APP_NAME = "Shared Paste";
+const APP_REPO = "dixitravi/copy";
+const APP_VERSION = (() => {
+  const s = document.querySelector('script[src*="app.js"]');
+  return (s && new URL(s.getAttribute("src"), location.href).searchParams.get("v")) || "dev";
+})();
+const fmtVersion = v => { const m = /^(\d{4})(\d{2})(\d{2})-(\d+)$/.exec(v); return m ? `${m[1]}.${m[2]}.${m[3]} · build ${m[4]}` : v; };
+const browserName = () => {
+  const ua = navigator.userAgent;
+  const m = ua.match(/Edg\/([\d.]+)/) ? ["Edge", ua.match(/Edg\/([\d.]+)/)[1]]
+    : ua.match(/CriOS\/([\d.]+)/) ? ["Chrome", ua.match(/CriOS\/([\d.]+)/)[1]]
+    : ua.match(/Chrome\/([\d.]+)/) ? ["Chrome", ua.match(/Chrome\/([\d.]+)/)[1]]
+    : ua.match(/Firefox\/([\d.]+)/) ? ["Firefox", ua.match(/Firefox\/([\d.]+)/)[1]]
+    : ua.match(/Version\/([\d.]+).*Safari/) ? ["Safari", ua.match(/Version\/([\d.]+)/)[1]] : ["Browser", ""];
+  return `${m[0]} ${m[1].split(".")[0]}`.trim();
+};
+async function openAbout() {
+  const row = (k, v) => h("tr", {}, h("th", {}, k), h("td", {}, v));
+  const published = h("span", { class: "muted-p" }, "Checking…");
+  const update = h("span", { class: "muted-p" }, "Checking…");
+  const folders = allFolderNames(S.layout).length;
+  const protectedCount = Object.keys(S.locks).length;
+  const guests = Object.values(S.locks).reduce((n, r) => n + (r?.guests?.length || 0), 0);
+  let master = "Checking…";
+  const masterEl = h("span", {}, master);
+  const body = h("div", { class: "about" },
+    h("div", { class: "about-head" },
+      h("span", { class: "logo" }, "⧉"),
+      h("div", {}, h("strong", {}, `${APP_NAME} 1.0`), h("span", {}, "Pages, notes and files shared across your devices"))),
+    h("table", { class: "about-table" },
+      row("Version", h("span", {}, fmtVersion(APP_VERSION), h("code", { class: "about-code" }, `v=${APP_VERSION}`))),
+      row("Last published", published),
+      row("Updates", update),
+      row("Live site", h("a", { href: location.origin + location.pathname, target: "_blank", rel: "noopener" }, location.host + location.pathname)),
+      row("Source code", h("a", { href: `https://github.com/${APP_REPO}`, target: "_blank", rel: "noopener" }, `github.com/${APP_REPO}`)),
+      row("Data server", `${new URL(API_URL).host} · Cloudflare Workers KV${MOCK ? " · mock data (this browser only)" : ""}`),
+      row("Your workspace", `${S.rooms.length} page${S.rooms.length === 1 ? "" : "s"} · ${folders} folder${folders === 1 ? "" : "s"} · ${protectedCount} password-protected · ${guests} guest password${guests === 1 ? "" : "s"}`),
+      row("Master recovery", masterEl),
+      row("Security", "Text and images of protected pages are encrypted in your browser (AES-GCM 256-bit, keys from PBKDF2). Passwords never leave your device."),
+      row("This device", `${userName()} · ${deviceLabel()} · ${browserName()}`),
+      row("Saves", S.lastSaveMs ? `Last save took ${(S.lastSaveMs / 1000).toFixed(1)} s · checks for changes every ${POLL_VISIBLE / 1000} s` : `Checks for changes every ${POLL_VISIBLE / 1000} s`)),
+    h("p", { class: "about-foot" }, `© ${new Date().getFullYear()} ${APP_NAME}`));
+  openModal({
+    title: "ℹ About",
+    body,
+    actions: [
+      h("button", { class: "btn ghost", onclick: openShortcuts }, "⌨ Shortcuts"),
+      h("button", { class: "btn primary", onclick: () => location.reload() }, "⟳ Reload app")
+    ]
+  });
+  getRecovery().then(r => { masterEl.textContent = r ? `Set up${r.setAt ? ` on ${new Date(r.setAt).toLocaleDateString()}` : ""}` : "Not set up"; })
+    .catch(() => { masterEl.textContent = "Couldn't check"; });
+  // latest published change on GitHub
+  try {
+    const res = await fetch(`https://api.github.com/repos/${APP_REPO}/commits/main`, { headers: { Accept: "application/vnd.github+json" } });
+    if (!res.ok) throw new Error();
+    const c = await res.json();
+    const when = new Date(c.commit.committer?.date || c.commit.author?.date);
+    published.textContent = `${when.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} (${timeAgo(when)}) · ${c.commit.message.split("\n")[0]}`;
+  } catch { published.textContent = "Couldn't check (offline or GitHub busy)"; }
+  // is this the newest version?
+  try {
+    const html = await (await fetch(`https://raw.githubusercontent.com/${APP_REPO}/main/index.html`, { cache: "no-store" })).text();
+    const latest = html.match(/app\.js\?v=([\w-]+)/)?.[1];
+    // versions look like 20261211-4: compare the date, then the build number
+    const num = v => { const m = /^(\d{8})-(\d+)$/.exec(v || ""); return m ? Number(m[1]) * 1000 + Number(m[2]) : null; };
+    const mine = num(APP_VERSION), pub = num(latest);
+    const behind = mine !== null && pub !== null && pub > mine;
+    update.textContent = !latest ? "Couldn't check"
+      : latest === APP_VERSION ? "✓ You have the latest version"
+      : behind ? `A newer version (${fmtVersion(latest)}) is published — press Reload app (it can take a minute or two to reach the live site)`
+      : `This copy is newer than the published one (${fmtVersion(latest)}) — not published yet`;
+    update.classList.toggle("about-new", behind);
+  } catch { update.textContent = "Couldn't check (offline?)"; }
+}
+
 function openShortcuts() {
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
   const rows = [
