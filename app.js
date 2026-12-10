@@ -2024,12 +2024,14 @@ function resetPageState() {
     images: [], files: [], imagesRaw: "", filesRaw: "", filesLoaded: false, filesError: false
   });
   clearAllBanners();
+  S.presenceText = "";
   $("filesCount").textContent = "";
 }
 
 async function openRoom(name, { force = false } = {}) {
   if (!name || (name === S.room && !force)) return;
   if (S.room && S.room !== name && !(await leaveCurrent())) return;
+  if (S.room !== name) clearEditing();
   const seq = ++S.seq;
   S.room = name;
   lsSet(NS + "last-room", name);
@@ -2099,6 +2101,93 @@ async function loadText(seq = S.seq) {
 }
 
 /* =========================================================
+   AUTOMATIC MERGE  (two devices edited the same page)
+   Three-way, line by line: base = the text both started from, mine = this
+   device, theirs = the version saved elsewhere. Changes to different lines are
+   combined; if both changed the same lines differently, nothing is merged and
+   the conflict banner asks which to keep (the other one goes to History).
+========================================================= */
+/* Differences from a to b as hunks: a[start, end) is replaced by `lines` (null if too big to compare) */
+function diffHunks(a, b) {
+  let pre = 0;
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  const A = a.slice(pre, a.length - suf), B = b.slice(pre, b.length - suf);
+  if (!A.length && !B.length) return [];
+  if (!A.length || !B.length) return [{ start: pre, end: pre + A.length, lines: B }];
+  const n = A.length, m = B.length;
+  if (n * m > 4e6) return null;                       // very large rewrites: don't guess
+  const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));   // longest common subsequence
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  }
+  const hunks = [];
+  let i = 0, j = 0, open = null;
+  const close = (ai, bj) => { if (open) { hunks.push({ start: pre + open.i, end: pre + ai, lines: B.slice(open.j, bj) }); open = null; } };
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { close(i, j); i++; j++; }
+    else { if (!open) open = { i, j }; if (dp[i + 1][j] >= dp[i][j + 1]) i++; else j++; }
+  }
+  if ((i < n || j < m) && !open) open = { i, j };
+  close(n, m);
+  return hunks;
+}
+/* Combined text, or null when both sides changed the same lines differently */
+function merge3(base, mine, theirs) {
+  if (mine === theirs) return mine;
+  if (base === mine) return theirs;
+  if (base === theirs) return mine;
+  const B = base.split("\n");
+  const hm = diffHunks(B, mine.split("\n")), ht = diffHunks(B, theirs.split("\n"));
+  if (!hm || !ht) return null;
+  const all = [...hm.map(x => ({ ...x, side: "m" })), ...ht.map(x => ({ ...x, side: "t" }))]
+    .sort((x, y) => x.start - y.start || x.end - y.end);
+  const isIns = x => x.start === x.end;
+  const touches = (x, y) => (x.start < y.end && y.start < x.end) || x.start === y.start ||
+    (isIns(x) && x.start > y.start && x.start < y.end) || (isIns(y) && y.start > x.start && y.start < x.end);
+  const groups = [];
+  for (const hk of all) {
+    const g = groups[groups.length - 1];
+    if (g && g.items.some(o => touches(o, hk))) { g.items.push(hk); g.end = Math.max(g.end, hk.end); }
+    else groups.push({ start: hk.start, end: hk.end, items: [hk] });
+  }
+  const render = (g, items) => {
+    const out = []; let p = g.start;
+    for (const x of items) { out.push(...B.slice(p, x.start), ...x.lines); p = x.end; }
+    out.push(...B.slice(p, g.end));
+    return out;
+  };
+  const result = []; let pos = 0;
+  for (const g of groups) {
+    let lines;
+    if (new Set(g.items.map(x => x.side)).size === 1) lines = render(g, g.items);
+    else {
+      const a = render(g, g.items.filter(x => x.side === "m")), b = render(g, g.items.filter(x => x.side === "t"));
+      if (a.length !== b.length || a.some((l, k) => l !== b[k])) return null;   // same lines, different edits
+      lines = a;
+    }
+    result.push(...B.slice(pos, g.start), ...lines);
+    pos = g.end;
+  }
+  result.push(...B.slice(pos));
+  return result.join("\n");
+}
+/* Someone else saved while you were typing: combine both when they changed different lines.
+   On success the editor holds the merged text and their version becomes the new base. */
+function mergeRemote() {
+  if (S.remoteRaw === null || S.remotePlain === null) return null;
+  const merged = merge3(S.serverPlain, editor.value, S.remotePlain);
+  if (merged === null) return null;
+  const who = S.remoteBy || "another device";
+  Object.assign(S, { serverRaw: S.remoteRaw, serverPlain: S.remotePlain, serverBy: S.remoteBy, serverAt: S.remoteAt, remoteRaw: null, remotePlain: null });
+  if (editor.value !== merged) setEditorValueKeepCursor(merged);
+  clearBanner("conflict");
+  if (merged !== S.serverPlain) toast(`Merged ${who}'s changes with yours`, { type: "success", timeout: 4000 });
+  return merged;
+}
+
+/* =========================================================
    SAVING
 ========================================================= */
 const isDirty = () => !!S.room && !S.loading && !S.locked && editor.value !== S.serverPlain;
@@ -2107,10 +2196,11 @@ const canEdit = () => !!S.room && !S.loading && !S.locked && canWrite(S.room);
 async function save({ silent = false, force = false, reason = null } = {}) {
   clearTimeout(S.autosave); clearTimeout(S.retryTimer);
   if (!canEdit() || editor.value === S.serverPlain) { updateStatus(); return true; }
-  if (S.remoteRaw !== null && !force) { showConflict(); return false; }
+  if (S.remoteRaw !== null && !force && mergeRemote() === null) { showConflict(); return false; }
   if (S.saving) { await sleep(200); return save({ silent, force, reason }); }
 
-  const room = S.room, seq = S.seq, plain = editor.value;
+  const room = S.room, seq = S.seq;
+  const t0 = performance.now();
   S.saving = true; S.saveGen++;
   setSaveState("saving");
   try {
@@ -2120,18 +2210,21 @@ async function save({ silent = false, force = false, reason = null } = {}) {
     const echo = S.recentOld.some(x => x.until > Date.now() && x.raw === latest.content);
     if (latest.content !== S.serverRaw && latest.content !== S.remoteRaw && !echo) {
       Object.assign(S, { remoteRaw: latest.content, remotePlain: await decodeFresh(latest.content), remoteBy: latest.by, remoteAt: latest.at });
-      if (!force) {
+      if (!force && mergeRemote() === null) {
         S.saving = false;
         setSaveState("saved");
         showConflict();
         return false;
       }
     }
+    const plain = editor.value;                 // includes anything merged just now
     const raw = await encodeContent(recordFor(room), plain);
-    await maybeSnapshot(room, reason);
+    const snap = takeSnapshot(room, reason);    // the version being replaced, if one is due
     const replaced = S.remoteRaw ?? S.serverRaw;
     const at = await putDoc(room, raw, editorName(room));
+    S.lastSaveMs = Math.round(performance.now() - t0);
     setOnline(true);
+    if (snap) pushHistory(room, snap).catch(() => {});   // after the save, in the background, so it never slows it down
     S.recentOld = [...S.recentOld.filter(x => x.until > Date.now()), { raw: replaced, until: Date.now() + 60000 }];
     if (seq === S.seq) {
       Object.assign(S, { serverRaw: raw, serverPlain: plain, serverBy: editorName(room), serverAt: at, remoteRaw: null, remotePlain: null, encrypted: isEnc(raw) });
@@ -2141,6 +2234,7 @@ async function save({ silent = false, force = false, reason = null } = {}) {
     }
     S.saving = false;
     setSaveState("saved");
+    $("saveState").title = `Last save took ${(S.lastSaveMs / 1000).toFixed(1)} s`;
     return true;
   } catch (ex) {
     S.saving = false;
@@ -2156,15 +2250,16 @@ function scheduleSave() {
   S.autosave = setTimeout(() => { if (S.remoteRaw === null) save({ silent: true }); }, AUTOSAVE_DELAY);
 }
 const savedTime = () => (S.serverAt ? new Date(S.serverAt) : new Date()).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const saveTook = () => S.lastSaveMs ? ` · took ${(S.lastSaveMs / 1000).toFixed(1)} s` : "";
 async function manualSave() {
   if (S.locked) return toast("Unlock the page first", { type: "warn" });
   if (!isDirty()) {
     // autosave already did it: still confirm, so it's clear the text is safe on the server
     flashSaveButton();
-    return toast(`✓ Everything is saved (last saved ${savedTime()})`, { type: "success", timeout: 3000 });
+    return toast(`✓ Everything is saved (last saved ${savedTime()}${saveTook()})`, { type: "success", timeout: 3000 });
   }
   if (await save({ force: S.remoteRaw !== null ? false : true })) {
-    toast(`✓ Saved at ${savedTime()}`, { type: "success", timeout: 3000 });
+    toast(`✓ Saved at ${savedTime()}${saveTook()}`, { type: "success", timeout: 3000 });
   }
 }
 
@@ -2196,7 +2291,7 @@ function showSaveButtonState(state) {
 }
 
 /* =========================================================
-   VERSION HISTORY  (not kept for password-protected pages)
+   VERSION HISTORY  (protected pages keep encrypted versions only)
 ========================================================= */
 async function pushHistory(room, entry) {
   const list = parseArr((await getDoc("history_" + room)).content);
@@ -2206,23 +2301,73 @@ async function pushHistory(room, entry) {
   while (list.length > 1 && JSON.stringify(list).length > HISTORY_MAX_BYTES) list.shift();
   await putDoc("history_" + room, JSON.stringify(list));
 }
-/* Before overwriting, keep the version being replaced (at most every 10 minutes, or always for clear/restore/overwrite). */
-async function maybeSnapshot(room, reason) {
-  if (S.meta[room]?.expiresAt || isProtected(room)) return;   // auto-clearing and protected pages keep no history
+/* The version a save is about to replace, when one is due (every 10 minutes, or always for
+   clear / restore / overwrite). Protected pages only ever keep the encrypted form. */
+function takeSnapshot(room, reason) {
+  if (S.meta[room]?.expiresAt) return null;                 // auto-clearing pages keep no history
   const theirs = S.remoteRaw !== null;
   const raw = theirs ? S.remoteRaw : S.serverRaw;
-  if (!raw || isEnc(raw)) return;
-  if (!reason && !S.forceSnap && Date.now() - (S.lastSnap[room] || 0) < SNAPSHOT_EVERY) return;
+  if (!raw || isProtected(room) !== isEnc(raw)) return null; // never a readable copy of a protected page
+  if (!reason && !S.forceSnap && Date.now() - (S.lastSnap[room] || 0) < SNAPSHOT_EVERY) return null;
   S.forceSnap = false;
+  S.lastSnap[room] = Date.now();
+  return {
+    content: raw,
+    by: (theirs ? S.remoteBy : S.serverBy) || "Unknown",
+    at: (theirs ? S.remoteAt : S.serverAt) || new Date().toISOString(),
+    reason: reason || "auto"
+  };
+}
+
+/* =========================================================
+   "ALSO EDITING ON …"  (who else is typing on this page right now)
+   "__presence__" = { deviceId: { room, name, device, at } }, written at most
+   every 45 s while typing; entries older than 2 minutes are ignored.
+========================================================= */
+const PRESENCE_KEY = "__presence__";
+const PRESENCE_EVERY = 45000, PRESENCE_FRESH = 120000;
+const DEVICE_ID = lsGet(NS + "device-id") || (() => { const id = randomHex(6); lsSet(NS + "device-id", id); return id; })();
+const deviceLabel = () => {
+  const ua = navigator.userAgent;
+  return /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android phone"
+    : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows PC" : /Linux/.test(ua) ? "Linux PC" : "browser";
+};
+let presenceSent = 0, presenceRoom = null;
+async function writePresence(room) {
   try {
-    await pushHistory(room, {
-      content: raw,
-      by: (theirs ? S.remoteBy : S.serverBy) || "Unknown",
-      at: (theirs ? S.remoteAt : S.serverAt) || new Date().toISOString(),
-      reason: reason || "auto"
-    });
-    S.lastSnap[room] = Date.now();
-  } catch { /* history is best-effort; never block a save */ }
+    const map = (await getJSON(PRESENCE_KEY, {})) || {};
+    const now = Date.now();
+    for (const [id, p] of Object.entries(map)) if (!p || now - Date.parse(p.at) > 5 * 60000) delete map[id];
+    if (room) map[DEVICE_ID] = { room, name: editorName(room), device: deviceLabel(), at: new Date().toISOString() };
+    else delete map[DEVICE_ID];
+    await putDoc(PRESENCE_KEY, JSON.stringify(map));
+  } catch {}
+}
+function markEditing() {
+  if (!S.room || Date.now() - presenceSent < PRESENCE_EVERY) return;
+  presenceSent = Date.now();
+  presenceRoom = S.room;
+  writePresence(S.room);
+}
+/* Leaving a page you were just typing in: take your name off it */
+function clearEditing() {
+  if (presenceRoom && Date.now() - presenceSent < PRESENCE_FRESH) writePresence(null);
+  presenceRoom = null; presenceSent = 0;
+}
+async function checkPresence() {
+  if (!S.room || S.locked) return clearBanner("presence");
+  let map;
+  try { map = (await getJSON(PRESENCE_KEY, {})) || {}; } catch { return; }
+  const now = Date.now();
+  const others = Object.entries(map)
+    .filter(([id, p]) => id !== DEVICE_ID && p && p.room === S.room && now - Date.parse(p.at) < PRESENCE_FRESH)
+    .map(([, p]) => `${p.name}${p.device ? ` on ${p.device}` : ""}`);
+  const text = others.length
+    ? `✎ Also being edited by ${others.join(", ")}. Changes to different lines are merged automatically.`
+    : "";
+  if (text === S.presenceText) return;
+  S.presenceText = text;
+  if (text) setBanner("presence", { type: "info", text }); else clearBanner("presence");
 }
 
 async function openHistory() {
@@ -2234,11 +2379,11 @@ async function openHistory() {
   const info = h("span", {}, "");
   const restoreBtn = h("button", { class: "btn primary sm", disabled: true }, "Restore this version");
   const copyBtn = h("button", { class: "btn sm", disabled: true }, "Copy");
-  const snapBtn = h("button", { class: "btn sm", disabled: prot }, "＋ Save current version");
+  const snapBtn = h("button", { class: "btn sm" }, "＋ Save current version");
   const wipeBtn = h("button", { class: "btn sm ghost hidden" }, "🗑 Delete old versions");
   const body = h("div", {},
-    h("div", { class: `note ${prot ? "warn" : ""}` }, prot
-      ? "History isn't kept for password-protected pages, so nothing readable is left outside the lock."
+    h("div", { class: "note" }, prot
+      ? "Versions of this protected page are stored encrypted with its password, so nothing readable is kept outside the lock. They're kept automatically (at most every 10 minutes while editing) and always before Clear, Restore or overwriting someone's changes. The last 25 are kept."
       : "Versions are kept automatically (at most every 10 minutes while editing) and always before Clear, Restore or overwriting someone's changes. The last 25 are kept."),
     h("div", { class: "history" }, list,
       h("div", { class: "h-preview" }, h("div", { class: "h-bar" }, info, h("span", { style: "display:flex;gap:6px" }, copyBtn, restoreBtn)), pre)));
@@ -2249,7 +2394,7 @@ async function openHistory() {
   async function load() {
     try { entries = parseArr((await getDoc("history_" + room)).content).reverse(); }
     catch { list.replaceChildren(h("div", { class: "p-empty" }, "Couldn't load history.")); return; }
-    wipeBtn.classList.toggle("hidden", !(prot && entries.length));
+    wipeBtn.classList.toggle("hidden", !(prot && entries.some(e => !isEnc(e.content))));
     if (!entries.length) {
       list.replaceChildren(h("div", { class: "p-empty" }, S.meta[room]?.expiresAt ? "Auto-clearing pages don't keep history." : prot ? "No old versions stored." : "No saved versions yet."));
       return;
@@ -2278,7 +2423,7 @@ async function openHistory() {
     if (chosen === null || room !== S.room || S.locked) return;
     editor.value = chosen;
     m.close();
-    if (await save({ force: true, reason: "restore" })) { renderAll(); toast(prot ? "Version restored." : "Version restored. The previous text was saved in History.", { type: "success" }); }
+    if (await save({ force: true, reason: "restore" })) { renderAll(); toast("Version restored. The previous text was saved in History.", { type: "success" }); }
   };
   snapBtn.onclick = async () => {
     snapBtn.disabled = true;
@@ -2290,11 +2435,16 @@ async function openHistory() {
       toast("Current version saved", { type: "success" });
       await load();
     } catch (ex) { toast(errText(ex), { type: "error" }); }
-    finally { snapBtn.disabled = prot; }
+    finally { snapBtn.disabled = false; }
   };
   wipeBtn.onclick = async () => {
-    if (!(await confirmDialog({ title: "Delete old versions?", message: "They were saved before this page was protected and may be readable by anyone with the link.", okLabel: "Delete", danger: true }))) return;
-    try { await putDoc("history_" + room, ""); toast("Old versions deleted", { type: "success" }); await load(); }
+    if (!(await confirmDialog({ title: "Delete unencrypted old versions?", message: "They were saved before this page was protected and can be read by anyone with the link. Encrypted versions are kept.", okLabel: "Delete", danger: true }))) return;
+    try {
+      const keep = parseArr((await getDoc("history_" + room)).content).filter(e => isEnc(e.content));
+      await putDoc("history_" + room, keep.length ? JSON.stringify(keep) : "");
+      toast("Unencrypted old versions deleted", { type: "success" });
+      await load();
+    }
     catch (ex) { toast(errText(ex), { type: "error" }); }
   };
   load();
@@ -2311,7 +2461,7 @@ function showConflict() {
     actions: [
       { label: "Compare", fn: compareDialog },
       { label: "Load their version", fn: loadTheirs },
-      { label: "Keep mine", primary: true, fn: async () => { if (await save({ force: true, reason: "overwrite" })) toast(prot ? "Saved your version." : "Saved your version. Theirs is in History.", { type: "success" }); } }
+      { label: "Keep mine", primary: true, fn: async () => { if (await save({ force: true, reason: "overwrite" })) toast("Saved your version. Theirs is in History.", { type: "success" }); } }
     ]
   });
   updateStatus();
@@ -2319,8 +2469,11 @@ function showConflict() {
 async function loadTheirs() {
   const room = S.room;
   const prot = isProtected(room);
-  if (!prot && !S.meta[room]?.expiresAt && editor.value) {   // keep my edits in history first
-    try { await pushHistory(room, { content: editor.value, by: userName(), at: new Date().toISOString(), reason: "discard" }); } catch {}
+  if (!S.meta[room]?.expiresAt && editor.value) {   // keep my edits in history first (encrypted on protected pages)
+    try {
+      const mine = prot ? await encodeContent(recordFor(room), editor.value) : editor.value;
+      await pushHistory(room, { content: mine, by: editorName(room), at: new Date().toISOString(), reason: "discard" });
+    } catch {}
   }
   Object.assign(S, { serverRaw: S.remoteRaw, serverBy: S.remoteBy, serverAt: S.remoteAt, encrypted: prot || isEnc(S.remoteRaw) });
   if (S.remotePlain === null) { S.locked = true; S.serverPlain = ""; editor.value = ""; }
@@ -2329,7 +2482,7 @@ async function loadTheirs() {
   clearDraft(room);
   clearBanner("conflict");
   renderAll();
-  toast(prot ? "Loaded their version." : "Loaded their version. Yours was saved in History.", { type: "success" });
+  toast("Loaded their version. Yours was saved in History.", { type: "success" });
 }
 function compareDialog() {
   const theirs = S.remotePlain === null ? "🔒 Their version is locked with a password that isn't open here." : S.remotePlain;
@@ -2381,6 +2534,8 @@ async function refreshText() {
     renderAll();
   } else {
     Object.assign(S, { remoteRaw: d.content, remotePlain: plain, remoteBy: d.by, remoteAt: d.at });
+    // changed different lines from you? combine both and save; otherwise ask
+    if (mergeRemote() !== null) { renderAll(); scheduleSave(); return; }
     showConflict();
     notify(`“${room}” was changed by ${d.by || "someone"} while you were editing`);
   }
@@ -3113,6 +3268,7 @@ async function setMode(m) {
 ========================================================= */
 function onEditorInput() {
   if (!canEdit()) return;
+  markEditing();
   saveDraft();
   updateStatus(); updateCounts();
   scheduleSave();
@@ -3435,6 +3591,7 @@ async function tickOnce() {
     if (S.tickN % (hidden ? 4 : 10) === 0) await refreshTree();
     if (S.mode === "files") { if (S.tickN % (hidden ? 1 : 5) === 0) await refreshFiles(); }
     else await refreshText();
+    if (!hidden && S.mode !== "files" && S.tickN % 5 === 0) checkPresence();
     if (S.tickN % 10 === 0) { updateStatus(); renderPageHead(); }
   } finally { S.ticking = false; }
 }
