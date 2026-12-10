@@ -426,6 +426,7 @@ function userMenu() {
     { icon: notifOn ? "🔕" : "🔔", text: notifOn ? "Turn off desktop notifications" : "Desktop notifications", fn: toggleNotifications },
     { icon: "Aa", text: document.documentElement.dataset.font === "sans" ? "Editor font: monospace" : "Editor font: proportional", fn: toggleFont },
     { icon: "🌓", text: "Switch theme", fn: toggleTheme },
+    { icon: "👥", text: "Manage guests…", fn: manageGuests },
     { icon: "🛡", text: "Master recovery password…", fn: () => masterDialog() },
     { icon: "🔐", text: "Lock everything now", disabled: keyCache.size === 0, fn: lockEverything },
     { sep: true },
@@ -844,6 +845,40 @@ async function rewrapOwner(rec, oldPw, newPw, raw) {
 }
 
 /* Admin dialog: list guests, change read / edit, add, remove */
+/* Name menu → "Manage guests…": pick a locked page or folder, then manage its guests */
+function manageGuests() {
+  const isF = n => !S.rooms.includes(n);
+  // only items you can see (not hidden inside a locked folder), folders first
+  const items = Object.keys(S.locks)
+    .filter(n => isF(n) ? !lockedAbove(folderPath(n)) && !!findFolder(S.layout, n) : S.rooms.includes(n) && !hiddenPage(n))
+    .sort((a, b) => (isF(b) - isF(a)) || a.localeCompare(b));
+  const row = n => {
+    const rec = S.locks[n];
+    const count = (rec.guests || []).length;
+    const guestHere = roles.get(rec.id)?.role === "guest";
+    const where = isF(n) ? placeLabel(n) : [...pathOfPage(n), n].join(" › ");
+    const sub = guestHere ? "You opened this as a guest — only the owner can manage it"
+      : !rec.wrap ? "Older lock — change its password once to add guests"
+      : count ? `${count} guest${count > 1 ? "s" : ""}: ${rec.guests.map(g => `${g.label} (${g.access === "read" ? "read" : "edit"})`).join(", ")}`
+      : "No guests yet";
+    return h("button", {
+      class: "choice", disabled: guestHere || !rec.wrap,
+      onclick: () => { m.close(); guestDialog(n); }
+    },
+      h("span", { class: "c-ico" }, isF(n) ? "📁" : "📄"),
+      h("div", { style: "min-width:0" }, h("strong", {}, where), h("span", {}, sub)),
+      h("span", { class: "guest-count", title: `${count} guest${count === 1 ? "" : "s"}` }, String(count)));
+  };
+  const m = openModal({
+    title: "👥 Manage guests",
+    body: items.length
+      ? h("div", {},
+          h("div", { class: "note" }, "Pick a password-protected page or folder. You'll be asked for its owner password, then you can add guests, switch them between read only and edit, or remove them."),
+          h("div", { class: "choice-list" }, items.map(row)))
+      : h("div", { class: "note" }, "Nothing is password protected yet. Set a password on a page or folder first (⋯ menu → Set password…), then you can give guests access to it.")
+  });
+}
+
 async function guestDialog(name) {
   const entry = lockEntry(name);
   if (!entry) return;
