@@ -15,6 +15,7 @@ const HISTORY_MAX_BYTES = 2 * 1024 * 1024;
 const SNAPSHOT_EVERY = 10 * 60 * 1000;
 const POLL_VISIBLE = 3000, POLL_HIDDEN = 30000;
 const AUTOSAVE_DELAY = 1500;
+const NAMES_KEY = "__names__";                   // page id -> name shown (pages made before have their name as id)
 const LOCKS_KEY = "__locks__";                   // password locks, shared with index.html / app.js
 const LOCK_PREFIX = "ENC1:";
 const CHECK_TEXT = "shared-paste-check";
@@ -191,7 +192,7 @@ async function getJSON(key, fallback) { return parseJSON((await getDoc(key)).con
    STATE
 ========================================================= */
 const S = {
-  rooms: [], layout: [], meta: {}, treeSig: "",
+  rooms: [], layout: [], meta: {}, names: {}, treeSig: "",
   room: null, seq: 0, mode: "text",
   loading: true, locked: false, encrypted: false,
   serverRaw: "", serverPlain: "", serverBy: null, serverAt: null,
@@ -725,7 +726,7 @@ async function masterResetDialog({ name, folder, record }) {
   if (!rec) { toast("No master recovery password is set up, so this password can't be reset.", { type: "error", timeout: 6000 }); return null; }
   let raw = null, priv = null;
   await formDialog({
-    title: `Reset the password for “${name}”`,
+    title: `Reset the password for “${pname(name)}”`,
     note: `Enter the master recovery password to unlock this ${folder ? "folder" : "page"}. You'll then choose a new password for it.`,
     fields: [{ name: "m", label: "Master recovery password", type: "password" }],
     okLabel: "Unlock",
@@ -738,7 +739,7 @@ async function masterResetDialog({ name, folder, record }) {
   if (!raw) return null;
   rememberKey(record.id, await importMaster(raw), raw, { role: "owner" });
   const np = await formDialog({
-    title: `New password for “${name}”`,
+    title: `New password for “${pname(name)}”`,
     note: "It's unlocked. Choose a new password for it.",
     fields: pwFields("New password"),
     okLabel: "Save new password",
@@ -820,7 +821,7 @@ async function ensureGuestName(entry, guest) {
   if (!name) {
     const preset = lsGet("username") || "";
     const r = await formDialog({
-      title: `👋 Opening “${entry.name}” as a guest`,
+      title: `👋 Opening “${pname(entry.name)}” as a guest`,
       note: `${guest.access === "read" ? "You can read this " : "You can read and edit this "}${entry.folder ? "folder" : "page"}. Tell the owner who you are — your name is shown next to your changes.`,
       fields: [{ name: "name", label: "Your name", value: preset, placeholder: "e.g. Emily", maxLength: 40 }],
       okLabel: "Continue",
@@ -885,12 +886,12 @@ function manageGuests() {
   // only items you can see (not hidden inside a locked folder), folders first
   const items = Object.keys(S.locks)
     .filter(n => isF(n) ? !lockedAbove(folderPath(n)) && !!findFolder(S.layout, n) : S.rooms.includes(n) && !hiddenPage(n))
-    .sort((a, b) => (isF(b) - isF(a)) || a.localeCompare(b));
+    .sort((a, b) => (isF(b) - isF(a)) || pname(a).localeCompare(pname(b)));
   const row = n => {
     const rec = S.locks[n];
     const count = (rec.guests || []).length;
     const guestHere = roles.get(rec.id)?.role === "guest";
-    const where = isF(n) ? placeLabel(n) : [...pathOfPage(n), n].join(" › ");
+    const where = isF(n) ? placeLabel(n) : [...pathOfPage(n), pname(n)].join(" › ");
     const sub = guestHere ? "You opened this as a guest — only the owner can manage it"
       : !rec.wrap ? "Older lock — change its password once to add guests"
       : count ? `${count} guest${count > 1 ? "s" : ""}: ${rec.guests.map(g => `${g.label} (${g.access === "read" ? "read" : "edit"})`).join(", ")}`
@@ -920,7 +921,7 @@ async function guestDialog(name) {
   if (!entry.record.wrap) return toast("This lock was made by an older version. Change its password once, then guests can be added.", { type: "warn", timeout: 6000 });
   const auth = await passwordDialog(entry, {
     title: "Owner password", ownerOnly: true, okLabel: "Continue",
-    message: `Enter the owner password for “${name}” to manage its guest passwords.`
+    message: `Enter the owner password for “${pname(name)}” to manage its guest passwords.`
   });
   if (!auth) return;
   if (auth.recovered) return toast("Password reset. Open Guest passwords again with your new password.", { type: "info", timeout: 5000 });
@@ -942,9 +943,9 @@ async function guestDialog(name) {
     h("div", { class: "field" }, pwWrap(gpw)), h("div", { class: "field" }, pwWrap(gpw2)), err,
     h("div", { class: "modal-foot", style: "padding-top:4px" }, addBtn));
   const body = h("div", {},
-    h("div", { class: "note" }, `Give each person their own guest password. Guests can open “${name}” but can't change or remove its password, manage guests, or rename, move or delete it. Removing a guest re-encrypts the ${entry.folder ? "folder" : "page"} so their password stops working.`),
+    h("div", { class: "note" }, `Give each person their own guest password. Guests can open “${pname(name)}” but can't change or remove its password, manage guests, or rename, move or delete it. Removing a guest re-encrypts the ${entry.folder ? "folder" : "page"} so their password stops working.`),
     listEl, form);
-  const m = openModal({ title: `👥 Guest passwords · ${name}`, body, size: "wide" });
+  const m = openModal({ title: `👥 Guest passwords · ${pname(name)}`, body, size: "wide" });
 
   const fresh = async () => {
     const all = await getLocks();
@@ -1024,7 +1025,7 @@ async function guestDialog(name) {
   async function removeGuest(g) {
     const ok = await confirmDialog({
       title: `Remove guest “${g.label}”?`,
-      message: `Their password stops working. “${name}” is re-encrypted with a new key, so anything they saved from before can't be opened again. Other guests keep their passwords.`,
+      message: `Their password stops working. “${pname(name)}” is re-encrypted with a new key, so anything they saved from before can't be opened again. Other guests keep their passwords.`,
       okLabel: "Remove guest", danger: true
     });
     if (!ok) return;
@@ -1151,7 +1152,7 @@ function passwordDialog(entry, { title, message, okLabel = "Unlock", danger = fa
           "Can't be reset yet ⓘ");
     const form = h("form", { class: "form" },
       step ? h("div", { class: "hint", style: "margin:-4px 0 8px" }, step) : null,
-      h("p", { class: "muted-p", style: "margin-bottom:12px" }, message || `Enter the password for ${folder ? "folder" : "page"} “${name}”.`),
+      h("p", { class: "muted-p", style: "margin-bottom:12px" }, message || `Enter the password for ${folder ? "folder" : "page"} “${pname(name)}”.`),
       h("div", { class: "field" }, pwWrap(pw)), err,
       h("div", { class: "modal-foot", style: "justify-content:space-between;align-items:center" },
         forgot,
@@ -1183,7 +1184,7 @@ function passwordDialog(entry, { title, message, okLabel = "Unlock", danger = fa
         pw.select();
       } finally { okBtn.disabled = false; }
     });
-    const m = openModal({ title: title || `🔒 ${folder ? "Folder" : "Page"} “${name}”`, body: form, onClose: () => { if (!switching) finish(null); } });
+    const m = openModal({ title: title || `🔒 ${folder ? "Folder" : "Page"} “${pname(name)}”`, body: form, onClose: () => { if (!switching) finish(null); } });
   });
 }
 const pwFields = (label = "Password") => [
@@ -1271,27 +1272,64 @@ function folderOptions(excludeFolder, { skip } = {}) {
 /* "Top level" or the folder's full path, e.g. "Work › Projects" */
 const placeLabel = folder => folder ? [...folderPath(folder), folder].join(" › ") : "Top level";
 
-function checkName(name, ctx, except) {
+/* ---------- Page names ----------
+   A page is stored under its id. Pages made before this change use their name as id;
+   new pages get an id like "pg-1a2b3c4d5e" and their name is kept in "__names__".
+   So two folders can each have a page called "Notes", but one folder can't have two. */
+const pname = id => (S.names && S.names[id]) || id;                  // the name shown for a page id
+const nameIn = (ctx, id) => ctx.names[id] || id;
+async function getNames() {
+  const m = await getJSON(NAMES_KEY, {});
+  return m && typeof m === "object" && !Array.isArray(m) ? m : {};
+}
+function newPageId(rooms) {
+  let id;
+  do { id = "pg-" + randomHex(5); } while (rooms.includes(id));
+  return id;
+}
+function basicName(name) {
   if (!name) throw new UserError("Enter a name");
   if (name.length > 40) throw new UserError("Keep the name under 40 characters");
   if (name.includes("/")) throw new UserError("Names can't contain /");
+}
+/* A page name only has to be unique among the pages in the same folder (capital letters ignored) */
+function checkPageName(name, ctx, items, exceptId) {
+  basicName(name);
   const low = name.toLowerCase();
-  if ([...SIDE_PREFIXES, "__"].some(p => low.startsWith(p))) {
-    throw new UserError("Names can't start with image_, files_, history_ or __");
+  const clash = items.find(it => typeof it === "string" && it !== exceptId && nameIn(ctx, it).toLowerCase() === low);
+  if (clash) {
+    const where = items === ctx.tree ? "at the top level" : "in this folder";
+    throw new UserError(`There's already a page called “${nameIn(ctx, clash)}” ${where}. Pick a different name, or put it in another folder.`);
   }
-  const exceptLow = (except || "").toLowerCase();
+}
+/* Folder names stay unique everywhere (folder passwords are kept by folder name) */
+function checkFolderName(name, ctx, except) {
+  basicName(name);
+  const low = name.toLowerCase(), exceptLow = (except || "").toLowerCase();
   if (low === exceptLow) return;
-  // Names are unique across the whole app (capital letters ignored). Say exactly what's using it,
-  // because a page inside a locked folder isn't shown in the sidebar.
   const folder = allFolderNames(ctx.tree).find(n => n.toLowerCase() === low);
   if (folder) throw new UserError(`There's already a folder called “${folder}”. Pick a different name.`);
-  const page = ctx.rooms.find(n => n.toLowerCase() === low);
-  if (page) {
-    const path = locate(ctx.tree, isPage(page))?.path || [];
-    const where = path.length ? `in “${path.join(" › ")}”` : "at the top level";
-    const hidden = path.some(n => folderClosed(n)) ? " (inside a locked folder, so it isn't shown)" : "";
-    throw new UserError(`There's already a page called “${page}” ${where}${hidden}. Pick a different name.`);
-  }
+  if ([...SIDE_PREFIXES, "__"].some(p => low.startsWith(p))) throw new UserError("Folder names can't start with image_, files_, history_ or __");
+  const page = ctx.rooms.find(id => id.toLowerCase() === low);   // older pages are stored under their name
+  if (page) throw new UserError(`“${pname(name)}” is used inside the app by an existing page. Pick a different folder name.`);
+}
+/* The first free name among a folder's pages: "Notes", else "Notes_1", "Notes_2", … */
+function freeName(ctx, items, base, exceptId) {
+  const taken = new Set(items.filter(it => typeof it === "string" && it !== exceptId).map(it => nameIn(ctx, it).toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  let i = 1;
+  while (taken.has(`${base}_${i}`.toLowerCase())) i++;
+  return `${base}_${i}`;
+}
+/* After moving a page into items: rename it if that folder already has a page with its name */
+function renameIfTaken(ctx, items, id, renamed) {
+  const was = nameIn(ctx, id), now = freeName(ctx, items, was, id);
+  if (now !== was) { ctx.names[id] = now; renamed.push({ from: was, to: now }); }
+}
+function renameNotice(renamed, where) {
+  if (!renamed.length) return;
+  const list = renamed.map(r => `“${r.from}” → “${r.to}”`).join(", ");
+  toast(`Renamed ${list}, because ${where} already had a page with that name.`, { type: "warn", timeout: 9000 });
 }
 function renameKey(map, from, to) {
   if (!hasOwn(map, from) || from === to) return map;
@@ -1308,12 +1346,13 @@ async function commitTree(fn, { busy } = {}) {
   let moves = [];
   let busyShown = false;
   try {
-    const [rooms, layoutDoc, locks] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY), getLocks()]);
+    const [rooms, layoutDoc, locks, names] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY), getLocks(), getNames()]);
     const base = rooms.length ? rooms : ["default"];
     const oldTree = reconcileLayout(parseJSON(layoutDoc.content, []), base);
-    const ctx = { rooms: [...base], tree: structuredClone(oldTree), locks: { ...locks } };
+    const ctx = { rooms: [...base], tree: structuredClone(oldTree), locks: { ...locks }, names: { ...names } };
     await fn(ctx);
     const newTree = reconcileLayout(ctx.tree, ctx.rooms);
+    for (const id of Object.keys(ctx.names)) if (!ctx.rooms.includes(id) || ctx.names[id] === id) delete ctx.names[id];
 
     for (const room of ctx.rooms) {
       if (!base.includes(room)) continue;          // new or renamed pages keep their stored form
@@ -1331,6 +1370,7 @@ async function commitTree(fn, { busy } = {}) {
     if (busy || moves.length) { showBusy(busy || "Updating protected pages…"); busyShown = true; }
     const addsLock = Object.values(ctx.locks).some(r => !Object.values(locks).some(o => o?.id === r?.id));
     const locksChanged = JSON.stringify(ctx.locks) !== JSON.stringify(locks);
+    if (JSON.stringify(ctx.names) !== JSON.stringify(names)) await putDoc(NAMES_KEY, JSON.stringify(ctx.names));   // names first, so new pages never show as ids
     if (JSON.stringify(ctx.rooms) !== JSON.stringify(rooms)) await putRooms(ctx.rooms);
     if (JSON.stringify(newTree) !== JSON.stringify(oldTree) || !layoutDoc.content) await putDoc(LAYOUT_KEY, JSON.stringify(newTree));
     if (addsLock) await putDoc(LOCKS_KEY, JSON.stringify(ctx.locks));   // new keys must exist before pages use them
@@ -1342,9 +1382,9 @@ async function commitTree(fn, { busy } = {}) {
     }, () => { done++; if (moves.length > 1) setBusyDetail(`Updating pages… ${done} of ${moves.length}`); });
     if (locksChanged) await putDoc(LOCKS_KEY, JSON.stringify(ctx.locks));
 
-    S.rooms = ctx.rooms; S.layout = newTree; S.locks = ctx.locks;
-    S.treeSig = JSON.stringify([S.rooms, S.layout]);
-    if (failed.length) toast(`Couldn't re-lock: ${failed.join(", ")}. Try again later.`, { type: "error", timeout: 8000 });
+    S.rooms = ctx.rooms; S.layout = newTree; S.locks = ctx.locks; S.names = ctx.names;
+    S.treeSig = JSON.stringify([S.rooms, S.layout, S.names]);
+    if (failed.length) toast(`Couldn't re-lock: ${failed.map(pname).join(", ")}. Try again later.`, { type: "error", timeout: 8000 });
   } finally {
     S.treeBusy = false;
     if (busyShown) hideBusy();
@@ -1378,7 +1418,7 @@ function renderTree() {
   const build = (items, depth, parent) => {
     for (const it of foldersFirst(items)) {
       if (typeof it === "string") {
-        if (!filter || it.toLowerCase().includes(filter)) parent.append(pageRow(it, depth));
+        if (!filter || pname(it).toLowerCase().includes(filter)) parent.append(pageRow(it, depth));
         continue;
       }
       const closed = folderClosed(it.folder);       // a locked folder shows nothing inside until unlocked
@@ -1403,7 +1443,7 @@ function pageRow(name, depth) {
   const guarded = chainFor(name).length > 0;
   const row = h("div", {
     class: "tree-row page" + (name === S.room ? " active" : ""),
-    style: `--depth:${depth}`, draggable: true, tabIndex: 0, title: name,
+    style: `--depth:${depth}`, draggable: true, tabIndex: 0, title: pname(name),
     role: "button", "aria-current": name === S.room ? "page" : null
   },
     S.selecting
@@ -1411,7 +1451,7 @@ function pageRow(name, depth) {
       : h("span", { class: "tree-caret" }),
     h("span", { class: "tree-icon", title: guarded ? (chainLocked(name) ? "Locked" : "Unlocked for this session") : null },
       guarded ? (chainLocked(name) ? "🔒" : "🔓") : "📄"),
-    h("span", { class: "tree-name" }, name),
+    h("span", { class: "tree-name" }, pname(name)),
     exp ? h("span", { class: "tree-badge", title: `Auto-clears in ${timeLeft(exp)}` }, "⏳") : null,
     h("button", {
       class: "tree-more", "aria-label": `Options for ${name}`,
@@ -1569,7 +1609,7 @@ async function bulkMove() {
   const names = [...S.selected];
   if (!names.length) return;
   const blocked = names.filter(n => !canManagePage(n));
-  if (blocked.length) return toast(`${OWNER_ONLY} (${blocked.join(", ")})`, { type: "warn", timeout: 6000 });
+  if (blocked.length) return toast(`${OWNER_ONLY} (${blocked.map(pname).join(", ")})`, { type: "warn", timeout: 6000 });
   // where the pages are now, e.g. "Work (2), Top level (1)"
   const from = new Map();
   for (const n of names) { const f = pathOfPage(n).at(-1) || ""; from.set(f, (from.get(f) || 0) + 1); }
@@ -1577,7 +1617,9 @@ async function bulkMove() {
   // when they all share one folder, that folder isn't offered as a destination
   const options = folderOptions(null, from.size === 1 ? { skip: [...from.keys()][0] } : {});
   if (!options.length) return toast("There's no other folder to move these pages to.", { type: "info" });
-  const list = names.length <= 6 ? names.join(", ") : `${names.slice(0, 5).join(", ")} and ${names.length - 5} more`;
+  const shown = names.map(pname);
+  const list = shown.length <= 6 ? shown.join(", ") : `${shown.slice(0, 5).join(", ")} and ${shown.length - 5} more`;
+  const renamed = [];
   const r = await formDialog({
     title: `Move ${names.length} page${names.length > 1 ? "s" : ""}`,
     note: `Moving from: ${fromText} — ${list}`,
@@ -1596,6 +1638,7 @@ async function bulkMove() {
           if (here.arr === target) continue;                    // already there
           removeItem(ctx.tree, isPage(name));
           target.push(name);
+          renameIfTaken(ctx, target, name, renamed);
         }
       }, { busy: `Moving ${names.length} page${names.length > 1 ? "s" : ""}…` });
     }
@@ -1604,17 +1647,18 @@ async function bulkMove() {
   if (r.dest) { S.open.add(r.dest); saveOpen(); }
   setSelecting(false);
   toast(`Moved ${names.length} page${names.length > 1 ? "s" : ""} to ${r.dest ? `“${r.dest}”` : "top level"}`, { type: "success" });
+  renameNotice(renamed, r.dest ? `“${r.dest}”` : "the top level");
 }
 
 async function bulkDelete() {
   const names = [...S.selected];
   if (!names.length) return;
   const blocked = names.filter(n => !canManagePage(n));
-  if (blocked.length) return toast(`${OWNER_ONLY} (${blocked.join(", ")})`, { type: "warn", timeout: 6000 });
+  if (blocked.length) return toast(`${OWNER_ONLY} (${blocked.map(pname).join(", ")})`, { type: "warn", timeout: 6000 });
   if (S.rooms.filter(r => !names.includes(r)).length < 1) return toast("You need to keep at least one page", { type: "warn" });
   const ok = await confirmDialog({
     title: `Delete ${names.length} page${names.length > 1 ? "s" : ""}?`,
-    message: `${names.length <= 6 ? names.join(", ") : `${names.slice(0, 5).join(", ")} and ${names.length - 5} more`} — their text, images, files and history are removed for everyone. This can't be undone.`,
+    message: `${names.length <= 6 ? names.map(pname).join(", ") : `${names.slice(0, 5).map(pname).join(", ")} and ${names.length - 5} more`} — their text, images, files and history are removed for everyone. This can't be undone.`,
     okLabel: `Delete ${names.length}`, danger: true
   });
   if (!ok) return;
@@ -1660,12 +1704,12 @@ async function setPassword(name) {
   if (lockOf(S.locks, name)) return toast("This already has a password. Use Change password.", { type: "warn" });
   const isF = !S.rooms.includes(name);
   const v = await formDialog({
-    title: `🔑 Set a password for “${name}”`, note: lockNote(isF), noteType: "warn",
+    title: `🔑 Set a password for “${pname(name)}”`, note: lockNote(isF), noteType: "warn",
     fields: pwFields(), okLabel: "Set password", onSubmit: v => checkPw(v)
   });
   if (!v) return;
   // The first lock offers to create the master recovery password, so it can be reset later
-  const busyMsg = `Setting the password for “${name}”…`;
+  const busyMsg = `Setting the password for “${pname(name)}”…`;
   showBusy(busyMsg);
   let record = null;
   try {
@@ -1677,11 +1721,11 @@ async function setPassword(name) {
       if (!exists) throw new UserError("It was renamed or deleted by someone else");
       if (lockOf(ctx.locks, name)) throw new UserError("Someone else just set a password on it");
       ctx.locks[name] = record;
-    }, { busy: `Setting the password for “${name}”…` });
+    }, { busy: `Setting the password for “${pname(name)}”…` });
     // Close it straight away, so it shows as locked now instead of only after a refresh
     forgetKey(record.id);
     afterLock();
-    toast(`🔒 “${name}” is now password protected and locked${record.mwrap ? "" : " (no master reset)"}`, { type: "success" });
+    toast(`🔒 “${pname(name)}” is now password protected and locked${record.mwrap ? "" : " (no master reset)"}`, { type: "success" });
   } catch (ex) {
     if (record) forgetKey(record.id);
     toast(errText(ex), { type: "error" });
@@ -1691,10 +1735,10 @@ async function setPassword(name) {
 async function changePassword(name) {
   const entry = lockEntry(name);
   if (!entry) return;
-  const cur = await passwordDialog(entry, { title: "Current password", message: `Enter the current owner password for “${name}”.`, okLabel: "Continue", ownerOnly: true });
+  const cur = await passwordDialog(entry, { title: "Current password", message: `Enter the current owner password for “${pname(name)}”.`, okLabel: "Continue", ownerOnly: true });
   if (!cur || cur.recovered) { renderAll(); return; }     // the master reset already asked for a new password
   const v = await formDialog({
-    title: `New password for “${name}”`, fields: pwFields("New password"), okLabel: "Change password",
+    title: `New password for “${pname(name)}”`, fields: pwFields("New password"), okLabel: "Change password",
     onSubmit: async v => {
       checkPw(v);
       if (entry.record.wrap) await saveLockRecord(entry.record.id, r => rewrapOwner(r, cur.password, v.pw, cur.raw));
@@ -1708,7 +1752,7 @@ async function changePassword(name) {
       await commitTree(ctx => {
         if (!lockOf(ctx.locks, name)) throw new UserError("This lock was removed by someone else");
         ctx.locks[name] = record;
-      }, { busy: `Changing the password for “${name}”…` });
+      }, { busy: `Changing the password for “${pname(name)}”…` });
     } catch (ex) { return toast(errText(ex), { type: "error" }); }
   }
   renderAll();
@@ -1718,16 +1762,16 @@ async function changePassword(name) {
 async function removePassword(name) {
   const entry = lockEntry(name);
   if (!entry) return;
-  if (!(await passwordDialog(entry, { title: "Current password", message: `Enter the owner password for “${name}” to remove it. Its guest passwords stop working too.`, okLabel: "Continue", ownerOnly: true }))) return;
+  if (!(await passwordDialog(entry, { title: "Current password", message: `Enter the owner password for “${pname(name)}” to remove it. Its guest passwords stop working too.`, okLabel: "Continue", ownerOnly: true }))) return;
   const ok = await confirmDialog({
-    title: `Remove the password from “${name}”?`,
+    title: `Remove the password from “${pname(name)}”?`,
     message: "Its text and images will be stored as plain text again, readable by anyone with the link.",
     okLabel: "Remove password", danger: true
   });
   if (!ok) return;
-  showBusy(`Removing the password from “${name}”…`);
+  showBusy(`Removing the password from “${pname(name)}”…`);
   try {
-    await commitTree(ctx => { delete ctx.locks[name]; }, { busy: `Removing the password from “${name}”…` });
+    await commitTree(ctx => { delete ctx.locks[name]; }, { busy: `Removing the password from “${pname(name)}”…` });
     forgetKey(entry.record.id);
     renderAll();
     toast("Password removed", { type: "success" });
@@ -1748,7 +1792,7 @@ async function lockNow(name) {
   if (isDirty()) await save({ silent: true });
   forgetKey(rec.id);
   afterLock();
-  toast(`🔒 “${name}” locked`);
+  toast(`🔒 “${pname(name)}” locked`);
 }
 async function lockEverything() {
   if (isDirty()) await save({ silent: true });
@@ -1788,11 +1832,19 @@ async function createItem(kind, parent) {
       if (v.parent && folderClosed(v.parent)) await ensureKey(lockEntry(v.parent));
       if (v.parent) assertManageFolder(v.parent);
       await commitTree(ctx => {
-        checkName(v.name, ctx);
         const target = v.parent ? findFolder(ctx.tree, v.parent)?.items : ctx.tree;
         if (!target) throw new UserError("That folder no longer exists");
-        target.push(isFolderKind ? { folder: v.name, items: [] } : v.name);
-        if (!isFolderKind) ctx.rooms.push(v.name);
+        if (isFolderKind) {
+          checkFolderName(v.name, ctx);
+          target.push({ folder: v.name, items: [] });
+        } else {
+          checkPageName(v.name, ctx, target);       // only pages in the same folder must have different names
+          const id = newPageId(ctx.rooms);
+          target.push(id);
+          ctx.rooms.push(id);
+          ctx.names[id] = v.name;
+          v.id = id;
+        }
       });
     }
   });
@@ -1801,7 +1853,7 @@ async function createItem(kind, parent) {
   if (isFolderKind) { S.open.add(r.name); saveOpen(); renderTree(); toast(`Folder “${r.name}” created`, { type: "success" }); }
   else {
     saveOpen();
-    await openRoom(r.name);
+    await openRoom(r.id);
     if (S.mode !== "text") await setMode("text");
     toast(`Page “${r.name}” created`, { type: "success" });
     editor.focus();
@@ -1814,35 +1866,25 @@ async function copyKey(from, to) {
   return !!d.content;
 }
 
-async function renamePage(old) {
-  if (!canManagePage(old)) return toast(OWNER_ONLY, { type: "warn" });
-  if (old === S.room && !(await leaveCurrent())) return;
+async function renamePage(id) {
+  if (!canManagePage(id)) return toast(OWNER_ONLY, { type: "warn" });
+  const oldName = pname(id);
+  // renaming only changes the name shown; the page's data stays where it is
   const r = await formDialog({
     title: "Rename page",
-    fields: [{ name: "name", label: "New name", value: old, maxLength: 40 }],
+    fields: [{ name: "name", label: "New name", value: oldName, maxLength: 40 }],
     okLabel: "Rename",
     onSubmit: async v => {
-      if (v.name === old) return;
-      checkName(v.name, { rooms: S.rooms, tree: S.layout }, old); // quick check before copying data
-      // Stored text and images are copied as they are, so a protected page stays protected
-      const keys = ["", ...SIDE_PREFIXES];
-      const had = await Promise.all(keys.map(p => copyKey(p + old, p + v.name)));
+      if (v.name === oldName) return;
       await commitTree(ctx => {
-        checkName(v.name, ctx, old);
-        const l = locate(ctx.tree, isPage(old));
+        const l = locate(ctx.tree, isPage(id));
         if (!l) throw new UserError("This page was deleted by someone else");
-        l.arr[l.idx] = v.name;
-        ctx.rooms = ctx.rooms.map(x => x === old ? v.name : x);
-        ctx.locks = renameKey(ctx.locks, old, v.name);
+        checkPageName(v.name, ctx, l.arr, id);
+        ctx.names[id] = v.name;
       });
-      await Promise.all(keys.map((p, i) => had[i] ? putDoc(p + old, p === "image_" ? "[]" : "") : null));
-      if (S.meta[old]) await mutateMeta(m => { m[v.name] = m[old]; delete m[old]; }).catch(() => {});
     }
   });
-  if (!r || r.name === old) return;
-  const draft = lsGet(NS + "draft:" + old);
-  if (draft) { lsSet(NS + "draft:" + r.name, draft); lsDel(NS + "draft:" + old); }
-  if (S.room === old) { S.room = r.name; lsSet(NS + "last-room", r.name); updateUrl(); }
+  if (!r || r.name === oldName) return;
   renderTree(); renderPageHead();
   toast(`Renamed to “${r.name}”`, { type: "success" });
 }
@@ -1856,7 +1898,7 @@ async function renameFolder(old) {
     onSubmit: async v => {
       if (v.name === old) return;
       await commitTree(ctx => {
-        checkName(v.name, ctx, old);
+        checkFolderName(v.name, ctx, old);
         const f = findFolder(ctx.tree, old);
         if (!f) throw new UserError("This folder no longer exists");
         f.folder = v.name;
@@ -1882,15 +1924,19 @@ async function moveItem({ type, name }, dest) {
   }
   const current = type === "page" ? pathOfPage(name).at(-1) || null : (folderPath(name).at(-1) || null);
   if ((current || null) === (dest || null)) return;
+  const label = type === "page" ? pname(name) : name;
+  const renamed = [];
   await commitTree(ctx => {
     const item = removeItem(ctx.tree, type === "page" ? isPage(name) : isFolder(name));
     if (!item) throw new UserError("It was already moved or deleted");
     const target = dest ? findFolder(ctx.tree, dest)?.items : ctx.tree;
     if (!target) throw new UserError("That folder no longer exists");
     target.push(item);
+    if (type === "page") renameIfTaken(ctx, target, name, renamed);   // "Notes" → "Notes_1" if the folder has one
   });
   if (dest) { S.open.add(dest); saveOpen(); renderTree(); }
-  toast(`Moved “${name}” to ${dest ? `“${dest}”` : "top level"}`, { type: "success" });
+  toast(`Moved “${label}” to ${dest ? `“${dest}”` : "top level"}`, { type: "success" });
+  renameNotice(renamed, dest ? `“${dest}”` : "the top level");
 }
 async function moveDialog(type, name) {
   if (type === "page" ? !canManagePage(name) : !canManageFolder(name)) return toast(OWNER_ONLY, { type: "warn" });
@@ -1898,9 +1944,9 @@ async function moveDialog(type, name) {
   const exclude = type === "folder" ? name : null;
   // the place it's already in isn't offered; it's shown as "Moving from" instead
   const options = folderOptions(exclude, { skip: current });
-  if (!options.length) return toast(`There's no other folder to move “${name}” to.`, { type: "info" });
+  if (!options.length) return toast(`There's no other folder to move “${pname(name)}” to.`, { type: "info" });
   await formDialog({
-    title: `Move “${name}”`,
+    title: `Move “${pname(name)}”`,
     note: `Moving from: ${placeLabel(current)}`,
     fields: [{ name: "dest", label: "Move to", type: "select", value: options[0].value, options }],
     okLabel: "Move",
@@ -1914,21 +1960,22 @@ async function confirmLocksFor(entries, what) {
   for (const e of entries) {
     if (!e || seen.has(e.record.id)) continue;
     seen.add(e.record.id);
-    await confirmPassword(e, { title: "Confirm delete", message: `Enter the password for ${e.folder ? "folder" : "page"} “${e.name}” to delete ${what}.`, okLabel: "Delete", danger: true });
+    await confirmPassword(e, { title: "Confirm delete", message: `Enter the password for ${e.folder ? "folder" : "page"} “${pname(e.name)}” to delete ${what}.`, okLabel: "Delete", danger: true });
   }
 }
 
 async function deletePage(name) {
   if (!canManagePage(name)) return toast(OWNER_ONLY, { type: "warn" });
+  const shownName = pname(name);
   if (S.rooms.length <= 1) return toast("You can't delete the only page", { type: "warn" });
   const ok = await confirmDialog({
-    title: `Delete “${name}”?`,
+    title: `Delete “${pname(name)}”?`,
     message: "Its text, images, files and version history are removed for everyone. This can't be undone.",
     okLabel: "Delete page", danger: true
   });
   if (!ok) return;
   try {
-    await confirmLocksFor(chainFor(name), `“${name}”`);
+    await confirmLocksFor(chainFor(name), `“${pname(name)}”`);
     await commitTree(ctx => {
       removeItem(ctx.tree, isPage(name));
       ctx.rooms = ctx.rooms.filter(r => r !== name);
@@ -1943,7 +1990,7 @@ async function deletePage(name) {
       S.room = null;                       // so nothing is saved back to the deleted page
       await openRoom(S.rooms[0]);
     }
-    toast(`Deleted “${name}”`, { type: "success" });
+    toast(`Deleted “${shownName}”`, { type: "success" });
   } catch (ex) { toast(errText(ex), { type: "error" }); }
 }
 
@@ -1953,21 +2000,25 @@ async function deleteFolder(name) {
   const n = f ? countPages(f.items) : 0;
   const parent = folderPath(name).at(-1);
   const ok = await confirmDialog({
-    title: `Delete folder “${name}”?`,
+    title: `Delete folder “${pname(name)}”?`,
     message: n ? `The ${n} page${n > 1 ? "s" : ""} inside will move to ${parent ? `“${parent}”` : "the top level"}. No pages are deleted.` : "The folder is empty.",
     okLabel: "Delete folder", danger: true
   });
   if (!ok) return;
   try {
-    await confirmLocksFor([lockEntry(name), ...(f ? allPages(f.items).flatMap(p => chainFor(p)) : [])], `folder “${name}”`);
+    await confirmLocksFor([lockEntry(name), ...(f ? allPages(f.items).flatMap(p => chainFor(p)) : [])], `folder “${pname(name)}”`);
+    const renamed = [];
     await commitTree(ctx => {
       const l = locate(ctx.tree, isFolder(name));
       if (!l) return;
-      l.arr.splice(l.idx, 1, ...l.arr[l.idx].items);
+      const moved = l.arr[l.idx].items;
+      l.arr.splice(l.idx, 1, ...moved);
+      for (const it of moved) if (typeof it === "string") renameIfTaken(ctx, l.arr, it, renamed);
       delete ctx.locks[name];
     });
     S.open.delete(name); saveOpen();
-    toast(`Folder “${name}” deleted`, { type: "success" });
+    toast(`Folder “${pname(name)}” deleted`, { type: "success" });
+    renameNotice(renamed, parent ? `“${parent}”` : "the top level");
   } catch (ex) { toast(errText(ex), { type: "error" }); }
 }
 
@@ -1997,7 +2048,7 @@ async function sweepExpired() {
     await expireRoom(room);
   }
   if (S.room && isExpired(S.room) && await expireRoom(S.room)) {
-    toast(`“${S.room}” reached its auto-clear time and was cleared`, { type: "warn" });
+    toast(`“${pname(S.room)}” reached its auto-clear time and was cleared`, { type: "warn" });
     await loadText(S.seq);
     if (S.mode === "files") await loadFiles(S.seq);
   }
@@ -2007,7 +2058,7 @@ async function expiryDialog(room = S.room) {
   if (!canManagePage(room)) return toast(OWNER_ONLY, { type: "warn" });
   const exp = S.meta[room]?.expiresAt;
   await formDialog({
-    title: `Auto-clear “${room}”`,
+    title: `Auto-clear “${pname(room)}”`,
     note: exp
       ? `Currently set to clear in ${timeLeft(exp)} (${new Date(exp).toLocaleString()}).`
       : "Good for passwords or one-time content. The page itself stays; its contents are wiped.",
@@ -2027,7 +2078,7 @@ async function expiryDialog(room = S.room) {
         if (v.after === "off") delete m[room];
         else m[room] = { ...(m[room] || {}), expiresAt: new Date(Date.now() + Number(v.after)).toISOString(), setBy: userName() };
       });
-      toast(v.after === "off" ? "Auto-clear turned off" : `“${room}” will clear in ${timeLeft(S.meta[room].expiresAt)}`, { type: "success" });
+      toast(v.after === "off" ? "Auto-clear turned off" : `“${pname(room)}” will clear in ${timeLeft(S.meta[room].expiresAt)}`, { type: "success" });
     }
   });
 }
@@ -2436,7 +2487,7 @@ async function openHistory() {
       : "Versions are kept automatically (at most every 10 minutes while editing) and always before Clear, Restore or overwriting someone's changes. The last 25 are kept."),
     h("div", { class: "history" }, list,
       h("div", { class: "h-preview" }, h("div", { class: "h-bar" }, info, h("span", { style: "display:flex;gap:6px" }, copyBtn, restoreBtn)), pre)));
-  const m = openModal({ title: `History · ${room}`, body, size: "wide", actions: [wipeBtn, snapBtn] });
+  const m = openModal({ title: `History · ${pname(room)}`, body, size: "wide", actions: [wipeBtn, snapBtn] });
 
   let entries = [];
   let chosen = null;
@@ -2579,7 +2630,7 @@ async function refreshText() {
       editor.disabled = false;
       setEditorValueKeepCursor(plain);
       $("content").classList.remove("flash"); void $("content").offsetWidth; $("content").classList.add("flash");
-      if (!wasLocked) notify(`“${room}” was updated by ${d.by || "someone"}`);
+      if (!wasLocked) notify(`“${pname(room)}” was updated by ${d.by || "someone"}`);
     }
     renderAll();
   } else {
@@ -2587,28 +2638,29 @@ async function refreshText() {
     // changed different lines from you? combine both and save; otherwise ask
     if (mergeRemote() !== null) { renderAll(); scheduleSave(); return; }
     showConflict();
-    notify(`“${room}” was changed by ${d.by || "someone"} while you were editing`);
+    notify(`“${pname(room)}” was changed by ${d.by || "someone"} while you were editing`);
   }
 }
 
 async function refreshTree() {
   if (S.treeBusy) return;
-  let rooms, layoutDoc, meta, locks;
-  try { [rooms, layoutDoc, meta, locks] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY), getJSON(META_KEY, {}), getLocks()]); }
+  let rooms, layoutDoc, meta, locks, names;
+  try { [rooms, layoutDoc, meta, locks, names] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY), getJSON(META_KEY, {}), getLocks(), getNames()]); }
   catch { return; }
   if (S.treeBusy) return;
   const locksChanged = JSON.stringify(locks) !== JSON.stringify(S.locks);
   S.locks = locks;
   const base = rooms.length ? rooms : ["default"];
   const layout = reconcileLayout(parseJSON(layoutDoc.content, []), base);
-  const sig = JSON.stringify([base, layout]);
+  const sig = JSON.stringify([base, layout, names]);
   const metaChanged = JSON.stringify(meta) !== JSON.stringify(S.meta);
   S.meta = meta && typeof meta === "object" && !Array.isArray(meta) ? meta : {};
   if (sig !== S.treeSig) {
-    S.rooms = base; S.layout = layout; S.treeSig = sig;
+    const openName = pname(S.room);
+    S.rooms = base; S.layout = layout; S.names = names; S.treeSig = sig;
     renderTree(); renderPageHead();
     if (S.room && !base.includes(S.room)) {
-      toast(`“${S.room}” was renamed or deleted by someone else`, { type: "warn", timeout: 6000 });
+      toast(`“${openName}” was deleted by someone else`, { type: "warn", timeout: 6000 });
       clearTimeout(S.autosave);
       S.room = null;
       openRoom(base[0]);
@@ -2664,7 +2716,7 @@ function renderLockScreen() {
   if (!$("unlockInput").value && $("unlockInput").type !== "password" && eye) eye.click();   // start hidden again
   const missing = !entry && S.locked;                  // sealed with a lock that no longer exists
   $("lockTitle").textContent = missing ? "Can't open this page"
-    : entry ? `${entry.folder ? "Folder" : "Page"} “${entry.name}” is locked` : "Locked";
+    : entry ? `${entry.folder ? "Folder" : "Page"} “${pname(entry.name)}” is locked` : "Locked";
   const all = S.room ? chainFor(S.room).filter(e => !keyCache.has(e.record.id)) : [];
   $("lockText").textContent = missing
     ? "Its text was locked with a password record that isn't in the lock list any more (it may have been removed in another app)."
@@ -2733,12 +2785,12 @@ async function openLockDialog() {
   if (guestLocks.length) {
     const acc = accessFor(room);
     const gm = openModal({
-      title: `🔐 Passwords · ${room}`,
+      title: `🔐 Passwords · ${pname(room)}`,
       body: h("div", { class: "choice-list" },
         h("div", { class: "note" }, `You opened this with a guest password (${acc === "read" ? "read only" : "can read and edit"}). Only the owner can change its password or guests.`),
         ...chainFor(room).filter(e => keyCache.has(e.record.id)).map(e =>
           h("button", { class: "choice", onclick: () => { gm.close(); lockNow(e.name); } },
-            h("span", { class: "c-ico" }, "🔒"), h("div", {}, h("strong", {}, `Lock ${e.folder ? "folder" : "page"} “${e.name}” now`), h("span", {}, "Close it on this device"))))) });
+            h("span", { class: "c-ico" }, "🔒"), h("div", {}, h("strong", {}, `Lock ${e.folder ? "folder" : "page"} “${pname(e.name)}” now`), h("span", {}, "Close it on this device"))))) });
     return;
   }
   const parent = pathOfPage(room).at(-1);
@@ -2747,7 +2799,7 @@ async function openLockDialog() {
       h("span", { class: "c-ico" }, ico), h("div", {}, h("strong", {}, title), h("span", {}, sub)));
   const items = [];
   if (folderLocks.length) {
-    items.push(h("div", { class: "note" }, `This page is protected by folder ${folderLocks.map(e => `“${e.name}”`).join(" and ")}.`));
+    items.push(h("div", { class: "note" }, `This page is protected by folder ${folderLocks.map(e => `“${pname(e.name)}”`).join(" and ")}.`));
   }
   if (own) {
     items.push(
@@ -2763,11 +2815,11 @@ async function openLockDialog() {
     }
   }
   for (const e of folderLocks) {
-    items.push(choice("👥", `Guest passwords for folder “${e.name}”`, "Read only or edit access, one password per person", () => guestDialog(e.name)));
-    items.push(choice("🔒", `Lock folder “${e.name}” now`, "Close it on this device", () => lockNow(e.name)));
+    items.push(choice("👥", `Guest passwords for folder “${pname(e.name)}”`, "Read only or edit access, one password per person", () => guestDialog(e.name)));
+    items.push(choice("🔒", `Lock folder “${pname(e.name)}” now`, "Close it on this device", () => lockNow(e.name)));
   }
   items.push(choice("🛡", "Master recovery password", "One password that can reset any forgotten password", () => masterDialog()));
-  const m = openModal({ title: `🔐 Passwords · ${room}`, body: h("div", { class: "choice-list" }, items) });
+  const m = openModal({ title: `🔐 Passwords · ${pname(room)}`, body: h("div", { class: "choice-list" }, items) });
 }
 
 /* =========================================================
@@ -3011,7 +3063,7 @@ function renderFiles() {
         h("div", { class: "img-actions" },
           h("button", { title: "View", "aria-label": "View", onclick: () => openLightbox(i) }, "⤢"),
           h("button", { title: "Copy image", "aria-label": "Copy image", onclick: () => copyImage(src) }, "⧉"),
-          h("button", { title: "Download", "aria-label": "Download", onclick: () => downloadDataUrl(src, `${S.room}-image-${i + 1}.${extFor(mimeOf(src))}`) }, "⬇"),
+          h("button", { title: "Download", "aria-label": "Download", onclick: () => downloadDataUrl(src, `${pname(S.room)}-image-${i + 1}.${extFor(mimeOf(src))}`) }, "⬇"),
           h("button", { class: "del", title: "Delete", "aria-label": "Delete", onclick: () => removeImage(src) }, "🗑")))))));
   }
   if (S.files.length) {
@@ -3138,7 +3190,7 @@ async function clearAllFiles() {
   if (!canWrite(S.room)) return toast(READ_ONLY, { type: "warn" });
   if (S.imagesLocked) return toast(IMG_LOCKED_MSG, { type: "warn" });
   if (!S.images.length && !S.files.length) return toast("There are no images or files to clear");
-  const ok = await confirmDialog({ title: "Remove all images and files?", message: `This removes ${S.images.length} image(s) and ${S.files.length} file(s) from “${S.room}” for everyone.`, okLabel: "Remove all", danger: true });
+  const ok = await confirmDialog({ title: "Remove all images and files?", message: `This removes ${S.images.length} image(s) and ${S.files.length} file(s) from “${pname(S.room)}” for everyone.`, okLabel: "Remove all", danger: true });
   if (!ok) return;
   const room = S.room, oldImgs = [...S.images], oldFil = S.filesRaw;
   queueFiles(async () => {
@@ -3172,7 +3224,7 @@ function openLightbox(i) {
     h("div", { class: "lb-top" }, counter,
       h("div", { class: "lb-actions" },
         h("button", { title: "Copy image", onclick: () => copyImage(S.images[lb.i]) }, "⧉"),
-        h("button", { title: "Download", onclick: () => downloadDataUrl(S.images[lb.i], `${S.room}-image-${lb.i + 1}.${extFor(mimeOf(S.images[lb.i]))}`) }, "⬇"),
+        h("button", { title: "Download", onclick: () => downloadDataUrl(S.images[lb.i], `${pname(S.room)}-image-${lb.i + 1}.${extFor(mimeOf(S.images[lb.i]))}`) }, "⬇"),
         h("button", { class: "del", title: "Delete", onclick: () => { const s = S.images[lb.i]; closeLightbox(); removeImage(s); } }, "🗑"),
         h("button", { title: "Close (Esc)", onclick: closeLightbox }, "✕"))),
     h("div", { class: "lb-stage" }, img,
@@ -3222,13 +3274,13 @@ mainEl.addEventListener("drop", e => {
 ========================================================= */
 function renderPageHead() {
   const room = S.room;
-  $("pageTitle").textContent = room || "…";
-  document.title = room ? `${room} · Shared Paste` : "Shared Paste 1.0";
+  $("pageTitle").textContent = room ? pname(room) : "…";
+  document.title = room ? `${pname(room)} · Shared Paste` : "Shared Paste 1.0";
   const path = room ? pathOfPage(room) : [];
   $("crumbs").textContent = ["Pages", ...path].join("  ›  ");
   const badges = [];
   if (room && (isProtected(room) || S.encrypted)) {
-    const via = chainFor(room).map(e => e.folder ? `folder “${e.name}”` : "its own password").join(" + ");
+    const via = chainFor(room).map(e => e.folder ? `folder “${pname(e.name)}”` : "its own password").join(" + ");
     badges.push(h("span", { class: "badge enc", title: via ? `Protected by ${via}` : "Encrypted" }, S.locked ? "🔒 Locked" : "🔓 Protected"));
   }
   const acc = room && !S.locked ? accessFor(room) : "owner";
@@ -3551,7 +3603,7 @@ function downloadTxt() {
   if (S.locked) return;
   const blob = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
   const href = URL.createObjectURL(blob);
-  const a = h("a", { href, download: `${S.room.replace(/[\\/:*?"<>|]/g, "_")}.txt` });
+  const a = h("a", { href, download: `${pname(S.room).replace(/[\\/:*?"<>|]/g, "_")}.txt` });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(href), 4000);
 }
@@ -3589,7 +3641,7 @@ function openShare() {
   const qr = h("div", { class: "qr" }, "Making QR code…");
   const local = location.protocol === "file:";
   openModal({
-    title: `Share “${S.room}”`,
+    title: `Share “${pname(S.room)}”`,
     body: h("div", {},
       local ? h("div", { class: "note warn" }, "This app is opened from a file on this computer, so the link only works here. Host index.html on a website (for example GitHub Pages or Cloudflare Pages) to share links with others.") : null,
       h("div", { class: "share-link" }, input,
@@ -3679,9 +3731,9 @@ function openPalette() {
   let items = [], active = 0, seq = 0, deepRows = [], deepState = "";
   function render() {
     const q = input.value.trim().toLowerCase();
-    const pages = S.rooms.filter(r => !hiddenPage(r) && (!q || r.toLowerCase().includes(q)))
+    const pages = S.rooms.filter(r => !hiddenPage(r) && (!q || pname(r).toLowerCase().includes(q)))
       .slice(0, q ? 20 : 8)
-      .map(r => ({ group: q ? "Pages" : "Jump to", icon: r === S.room ? "📍" : "📄", label: r, hint: pathOfPage(r).join(" › "), run: () => openRoom(r) }));
+      .map(r => ({ group: q ? "Pages" : "Jump to", icon: r === S.room ? "📍" : "📄", label: pname(r), hint: pathOfPage(r).join(" › "), run: () => openRoom(r) }));
     const acts = actions.filter(a => !q || a.label.toLowerCase().includes(q)).slice(0, q ? 8 : 5).map(a => ({ ...a, group: "Actions" }));
     items = [...pages, ...deepRows, ...acts];
     active = Math.min(active, Math.max(0, items.length - 1));
@@ -3730,7 +3782,7 @@ function openPalette() {
     if (my !== seq) return;
     deepState = res.length ? "" : "No text matches inside pages.";
     deepRows = res.slice(0, 15).map(r => ({
-      group: "Text matches", icon: "🔎", label: r.room,
+      group: "Text matches", icon: "🔎", label: pname(r.room),
       snipHtml: escapeHtml(r.snip).replace("\u0001", "<mark>").replace("\u0002", "</mark>"),
       run: async () => { await openRoom(r.room); if (S.mode !== "text") await setMode("text"); selectInEditor(q); }
     }));
@@ -3942,10 +3994,10 @@ const kick = () => schedule(0);
   const wanted = PARAMS.get("page") || PARAMS.get("room");
   const guess = wanted || lsGet(NS + "last-room");
   const pagePromise = guess ? getDoc(guess).catch(() => null) : null;
-  let rooms, layoutDoc, meta, locks;
+  let rooms, layoutDoc, meta, locks, names;
   try {
-    [rooms, layoutDoc, meta, locks] = await Promise.all([
-      getRooms(), getDoc(LAYOUT_KEY), getJSON(META_KEY, {}).catch(() => ({})), getLocks().catch(() => ({}))
+    [rooms, layoutDoc, meta, locks, names] = await Promise.all([
+      getRooms(), getDoc(LAYOUT_KEY), getJSON(META_KEY, {}).catch(() => ({})), getLocks().catch(() => ({})), getNames().catch(() => ({}))
     ]);
   } catch {
     $("pageTitle").textContent = "Offline";
@@ -3955,16 +4007,19 @@ const kick = () => schedule(0);
   }
   S.meta = meta || {};
   S.locks = locks || {};
+  S.names = names || {};
   if (typeof S.meta !== "object" || Array.isArray(S.meta)) S.meta = {};
   S.rooms = rooms.length ? rooms : ["default"];
   S.layout = reconcileLayout(parseJSON(layoutDoc.content, []), S.rooms);
-  S.treeSig = JSON.stringify([S.rooms, S.layout]);
+  S.treeSig = JSON.stringify([S.rooms, S.layout, S.names]);
   renderTree();
 
   const last = lsGet(NS + "last-room");
-  const start = S.rooms.includes(wanted) ? wanted : S.rooms.includes(last) ? last : S.rooms[0];
+  // a link can name a page by id or by its name
+  const wantedId = S.rooms.includes(wanted) ? wanted : (wanted ? S.rooms.find(id => pname(id) === wanted) : null);
+  const start = wantedId || (S.rooms.includes(last) ? last : S.rooms[0]);
   if (pagePromise && start === guess) S.prefetch = { room: start, promise: pagePromise };
-  if (wanted && wanted !== start) toast(`Page “${wanted}” doesn't exist`, { type: "warn" });
+  if (wanted && !wantedId) toast(`Page “${wanted}” doesn't exist`, { type: "warn" });
   await openRoom(start);
   sweepExpired();
   schedule(POLL_VISIBLE);
