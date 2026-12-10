@@ -136,19 +136,50 @@ async function apiPost(key, payload) {
   const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
   if (!res.ok) throw new Error(`POST failed: ${res.status}`);
 }
+/* Cloudflare KV can keep returning the previous value for up to about a minute after a save.
+   Each browser remembers what it saved recently; while that window lasts, a read that returns
+   the exact value it replaced is treated as out of date and what was saved is used instead.
+   (Without this, a deleted page could come back, or its name still look taken.) */
+const STALE_MS = 90000;
+const recentWrites = new Map();   // key -> { wrote, by, at, replaced: Set, until }
+const lastSeen = new Map();       // key -> raw value last read here
+function noteWrite(key, raw, by = null, at = null) {
+  const now = Date.now(), w = recentWrites.get(key);
+  const replaced = new Set(w && now < w.until ? w.replaced : []);
+  if (w && now < w.until && w.wrote !== raw) replaced.add(w.wrote);
+  if (lastSeen.has(key) && lastSeen.get(key) !== raw) replaced.add(lastSeen.get(key));
+  replaced.delete(raw);
+  recentWrites.set(key, { wrote: raw, by, at, replaced, until: now + STALE_MS });
+  lastSeen.set(key, raw);
+}
+function freshRead(key, raw) {
+  const w = recentWrites.get(key);
+  const stale = !!w && Date.now() < w.until && w.replaced.has(raw);
+  const value = stale ? w.wrote : raw;
+  lastSeen.set(key, value);
+  return { value, stale, w };
+}
 async function getDoc(key) {
   const d = await apiGet(key);
-  return { content: d?.content || "", by: d?.updatedBy || null, at: d?.updatedAt || null };
+  const raw = d?.content || "";
+  const { value, stale, w } = freshRead(key, raw);
+  if (stale) return { content: value, by: w.by, at: w.at };
+  return { content: raw, by: d?.updatedBy || null, at: d?.updatedAt || null };
 }
 async function putDoc(key, content, by = userName(), at = new Date().toISOString()) {
   await apiPost(key, { type: "content-update", content, updatedBy: by, updatedAt: at });
+  noteWrite(key, content, by, at);
   return at;
 }
 async function getRooms() {
   const d = await apiGet(ROOMS_KEY);
-  return Array.isArray(d) ? d.filter(x => typeof x === "string") : [];
+  const list = Array.isArray(d) ? d.filter(x => typeof x === "string") : [];
+  return JSON.parse(freshRead(ROOMS_KEY, JSON.stringify(list)).value);
 }
-const putRooms = rooms => apiPost(null, { type: "rooms-update", rooms });
+const putRooms = async rooms => {
+  await apiPost(null, { type: "rooms-update", rooms });
+  noteWrite(ROOMS_KEY, JSON.stringify(rooms));
+};
 function parseJSON(raw, fallback) {
   if (!raw) return fallback;
   try { return JSON.parse(raw); } catch { return fallback; }
@@ -377,7 +408,9 @@ function formDialog({ title, fields, okLabel = "Save", danger = false, note, not
    THEME, USER, SETTINGS
 ========================================================= */
 function renderTheme() {
-  $("themeBtn").textContent = document.documentElement.dataset.theme === "light" ? "🌞" : "🌙";
+  const light = document.documentElement.dataset.theme === "light";
+  $("themeBtn").textContent = light ? "🌞" : "🌙";
+  document.querySelector("meta[name=theme-color]")?.setAttribute("content", light ? "#ffffff" : "#10162a");   // phone browser bar colour
 }
 function toggleTheme() {
   const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -2070,7 +2103,12 @@ async function loadText(seq = S.seq) {
   if (S.mode !== "files") showState("loading", "Loading page…");
   updateStatus();
   let d;
-  try { d = await getDoc(room); setOnline(true); }
+  try {
+    const pre = S.prefetch?.room === room ? await S.prefetch.promise : null;   // fetched during startup
+    S.prefetch = null;
+    d = pre || await getDoc(room);
+    setOnline(true);
+  }
   catch {
     if (seq !== S.seq) return;
     setOnline(false);
@@ -3806,26 +3844,33 @@ const kick = () => schedule(0);
   if (["text", "preview", "files"].includes(savedMode)) S.mode = savedMode;
   updateViews();
 
-  let rooms, layoutDoc;
+  // Everything needed to show the first page is fetched together: one wait instead of four.
+  // The page itself is guessed (the link, or the last page used here) and fetched alongside.
+  const wanted = PARAMS.get("page") || PARAMS.get("room");
+  const guess = wanted || lsGet(NS + "last-room");
+  const pagePromise = guess ? getDoc(guess).catch(() => null) : null;
+  let rooms, layoutDoc, meta, locks;
   try {
-    [rooms, layoutDoc] = await Promise.all([getRooms(), getDoc(LAYOUT_KEY)]);
+    [rooms, layoutDoc, meta, locks] = await Promise.all([
+      getRooms(), getDoc(LAYOUT_KEY), getJSON(META_KEY, {}).catch(() => ({})), getLocks().catch(() => ({}))
+    ]);
   } catch {
     $("pageTitle").textContent = "Offline";
     setOnline(false);
     showState("error", "Couldn't reach the server. Check your connection.", () => location.reload());
     return;
   }
-  S.meta = await getJSON(META_KEY, {}).catch(() => ({})) || {};
-  S.locks = await getLocks().catch(() => ({}));
+  S.meta = meta || {};
+  S.locks = locks || {};
   if (typeof S.meta !== "object" || Array.isArray(S.meta)) S.meta = {};
   S.rooms = rooms.length ? rooms : ["default"];
   S.layout = reconcileLayout(parseJSON(layoutDoc.content, []), S.rooms);
   S.treeSig = JSON.stringify([S.rooms, S.layout]);
   renderTree();
 
-  const wanted = PARAMS.get("page") || PARAMS.get("room");
   const last = lsGet(NS + "last-room");
   const start = S.rooms.includes(wanted) ? wanted : S.rooms.includes(last) ? last : S.rooms[0];
+  if (pagePromise && start === guess) S.prefetch = { room: start, promise: pagePromise };
   if (wanted && wanted !== start) toast(`Page “${wanted}” doesn't exist`, { type: "warn" });
   await openRoom(start);
   sweepExpired();

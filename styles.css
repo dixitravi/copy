@@ -765,3 +765,44 @@ kbd {
   .seg button { padding: 0 9px; }
   .tool-btns { gap: 4px; }
 }
+
+/* =========================================================
+   PHONES & TOUCH SCREENS
+========================================================= */
+html, body { overflow-x: hidden; }
+.title-row { flex-wrap: wrap; row-gap: 4px; }
+.modal-card { max-height: calc(100dvh - 40px); }
+/* Touch screens have no hover: show the buttons that otherwise appear on hover, and make tap targets bigger */
+@media (hover: none) {
+  .img-actions { opacity: 1; }
+  .tree-more { opacity: 1; width: 32px; height: 32px; }
+  .tree-row { height: 40px; }
+  .fmt-btn { height: 36px; min-width: 36px; }
+  .menu button { padding: 11px 12px; }
+  .lb-nav { width: 48px; height: 48px; }
+}
+@media (max-width: 720px) {
+  /* iPhone Safari zooms the page when a text box uses text smaller than 16px */
+  .input, select.input, #editor, .palette-input, .modal-content input, .side-filter .input, .guest-row select.input { font-size: 16px; }
+  #editor { padding: 14px 16px; line-height: 1.6; }
+  .modal-wrap { padding: 12px; }
+  .modal-wrap.top { padding-top: 8dvh; }
+  .modal-body { padding: 8px 14px 16px; }
+  .modal-head { padding: 14px 14px 6px; }
+  .toasts { left: 12px; right: 12px; align-items: stretch; }
+  .toast { max-width: none; }
+  .files-wrap { padding: 12px; }
+  .dropzone { flex-wrap: wrap; padding: 14px; }
+  .gallery { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
+  .file-row { flex-wrap: wrap; }
+  .guest-row select.input { flex: 1 1 140px; }
+}
+/* iPhone home bar / notch (with viewport-fit=cover) */
+.statusbar { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+.toasts { bottom: calc(16px + env(safe-area-inset-bottom)); }
+.side-foot { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+.topbar { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+@media (max-width: 720px) {
+  .statusbar { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+  .topbar { padding-left: max(10px, env(safe-area-inset-left)); padding-right: max(10px, env(safe-area-inset-right)); }
+}
