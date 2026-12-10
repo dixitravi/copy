@@ -466,9 +466,10 @@ async function checkKey(key, check) {
   try { return (await openWith(key, check)) === CHECK_TEXT; } catch { return false; }
 }
 const importMaster = rawB64 => crypto.subtle.importKey("raw", b64ToBytes(rawB64), "AES-GCM", false, ["encrypt", "decrypt"]);
-function rememberKey(id, key, raw) {
+function rememberKey(id, key, raw, role) {
   keyCache.set(id, key);
   if (raw) rawCache.set(id, raw);
+  if (role) roles.set(id, role);
 }
 
 /* A new lock: a random content key wrapped by the password (and by the master recovery key, if set up) */
@@ -479,7 +480,7 @@ async function createLockRecord(password) {
   const record = { id: randomHex(8), salt: bytesToB64(salt), wrap: await sealWith(await deriveKey(password, salt), raw) };
   const sealed = await sealToRecovery(raw).catch(() => null);
   if (sealed) Object.assign(record, sealed);
-  rememberKey(record.id, master, raw);
+  rememberKey(record.id, master, raw, { role: "owner" });
   return { record, raw };
 }
 /* Same content key behind a new password; stored content is not touched */
@@ -488,14 +489,24 @@ async function rewrapLock(record, password, raw) {
   return { ...record, salt: bytesToB64(salt), wrap: await sealWith(await deriveKey(password, salt), raw) };
 }
 /* Returns { key, raw } for a password (raw is null for older locks); throws if wrong */
-async function openWithPassword(record, password) {
+async function openWithPassword(record, password, { ownerOnly = false } = {}) {
   const key = await deriveKey(password, b64ToBytes(record.salt));
   if (!record.wrap) {
     if (!(await checkKey(key, record.check))) throw new Error("Wrong password");
-    return { key, raw: null };
+    return { key, raw: null, role: { role: "owner" } };
   }
-  const raw = await openWith(key, record.wrap);
-  return { key: await importMaster(raw), raw };
+  try {
+    const raw = await openWith(key, record.wrap);
+    return { key: await importMaster(raw), raw, role: { role: "owner" } };
+  } catch (ex) {
+    if (ownerOnly) throw ex;
+    const g = await openAsGuest(record, password);   // not the owner password: maybe a guest password
+    if (!g) throw ex;
+    return {
+      key: await importMaster(g.raw), raw: g.raw, guest: g.guest,
+      role: { role: "guest", gid: g.guest.gid, access: g.guest.access === "read" ? "read" : "edit", label: g.guest.label }
+    };
+  }
 }
 function recordById(id, ...maps) {
   for (const m of [S.locks, ...maps]) {
@@ -677,31 +688,318 @@ async function masterResetDialog({ name, folder, record }) {
   let rec;
   try { rec = await getRecovery(); } catch (ex) { toast(errText(ex), { type: "error" }); return null; }
   if (!rec) { toast("No master recovery password is set up, so this password can't be reset.", { type: "error", timeout: 6000 }); return null; }
-  let raw = null;
+  let raw = null, priv = null;
   await formDialog({
     title: `Reset the password for “${name}”`,
     note: `Enter the master recovery password to unlock this ${folder ? "folder" : "page"}. You'll then choose a new password for it.`,
     fields: [{ name: "m", label: "Master recovery password", type: "password" }],
     okLabel: "Unlock",
     onSubmit: async v => {
-      let priv;
       try { priv = (await withBusy("Checking the master password…", () => openRecoveryPrivate(v.m, rec))).key; } catch { throw new UserError("That master password isn't right."); }
       try { raw = bytesToB64(new Uint8Array(await crypto.subtle.decrypt({ name: "RSA-OAEP" }, priv, b64ToBytes(record.mwrap)))); }
       catch { throw new UserError("This lock was made with an earlier master password, so it can't be reset with this one."); }
     }
   });
   if (!raw) return null;
-  rememberKey(record.id, await importMaster(raw), raw);
+  rememberKey(record.id, await importMaster(raw), raw, { role: "owner" });
   const np = await formDialog({
     title: `New password for “${name}”`,
     note: "It's unlocked. Choose a new password for it.",
     fields: pwFields("New password"),
     okLabel: "Save new password",
-    onSubmit: async v => { checkPw(v); await saveLockRecord(record.id, r => rewrapLock(r, v.pw, raw)); }
+    onSubmit: async v => {
+      checkPw(v);
+      await saveLockRecord(record.id, async r => {
+        const next = await rewrapLock(r, v.pw, raw);
+        if (r.guests?.length) {   // guest passwords were also sealed to the master key
+          const newK = await ownerKey(v.pw, next);
+          next.guests = await resealGuests(r.guests, newK, async g =>
+            g.pw_m ? td.decode(await crypto.subtle.decrypt({ name: "RSA-OAEP" }, priv, b64ToBytes(g.pw_m))) : null);
+        }
+        return next;
+      });
+    }
   });
   toast(np ? "Password reset. It's unlocked for this session." : "Unlocked for this session. The password wasn't changed.", { type: np ? "success" : "info", timeout: 5000 });
   renderAll();
   return { raw, recovered: true };
+}
+
+/* =========================================================
+   GUEST PASSWORDS
+   A lock can have guests: { gid, label, access: "edit" | "read", salt, wrap,
+   pw_o, pw_m, createdAt, by }. A guest password opens the same content key
+   ("wrap"), so guests can read (and, with "edit", change text and images).
+   Only the owner password (or the master password) can change or remove the
+   lock, manage guests, or rename / move / delete protected items.
+   pw_o = the guest password sealed with the owner's password key, so the
+   owner can re-issue it when the lock is re-keyed; pw_m = the same sealed
+   to the master recovery key, so it survives a master-password reset.
+   Usage log: "__guests__" = { gid: { name, at } } (who used which guest password).
+========================================================= */
+const GUESTS_LOG_KEY = "__guests__";
+const OWNER_ONLY = "Only the owner can do this. You opened it with a guest password.";
+const READ_ONLY = "You have read-only access to this page.";
+const roles = new Map();                         // lock id -> { role: "owner" | "guest", gid, access, label }
+
+function forgetKey(id) { keyCache.delete(id); rawCache.delete(id); roles.delete(id); }
+
+/* What the current person may do with a page: "owner" (everything), "edit" (guest who can
+   change text and images), "read" (guest, view only) or "locked" (not open here) */
+function accessFor(room) {
+  if (!room) return "owner";
+  let access = "owner";
+  for (const e of chainFor(room)) {
+    const r = roles.get(e.record.id);
+    if (!keyCache.has(e.record.id) || !r) return "locked";
+    if (r.role === "guest") access = r.access === "read" ? "read" : (access === "read" ? "read" : "edit");
+  }
+  return access;
+}
+const ownsLock = rec => !rec || roles.get(rec.id)?.role === "owner";
+const canManagePage = room => chainFor(room).every(e => ownsLock(e.record));
+const canManageFolder = name => !name || [...folderPath(name), name].every(n => ownsLock(lockOf(S.locks, n)));
+function assertManagePage(room) { if (!canManagePage(room)) throw new UserError(OWNER_ONLY); }
+function assertManageFolder(name) { if (!canManageFolder(name)) throw new UserError(OWNER_ONLY); }
+const canWrite = room => { const a = accessFor(room); return a === "owner" || a === "edit"; };
+
+/* Name shown next to a guest's edits, e.g. "Neha (guest)" */
+const guestNameKey = gid => NS + "guest-name:" + gid;
+function editorName(room) {
+  const g = room ? chainFor(room).map(e => roles.get(e.record.id)).find(r => r?.role === "guest") : null;
+  if (!g) return userName();
+  return `${lsGet(guestNameKey(g.gid)) || g.label || "Guest"} (guest)`;
+}
+
+/* Guest password → { raw, guest } or null */
+async function openAsGuest(record, password) {
+  for (const g of record.guests || []) {
+    try { return { raw: await openWith(await deriveKey(password, b64ToBytes(g.salt)), g.wrap), guest: g }; } catch {}
+  }
+  return null;
+}
+
+/* First time a guest password is used on this device, the guest says who they are */
+async function ensureGuestName(entry, guest) {
+  let name = lsGet(guestNameKey(guest.gid));
+  if (!name) {
+    const preset = lsGet("username") || "";
+    const r = await formDialog({
+      title: `👋 Opening “${entry.name}” as a guest`,
+      note: `${guest.access === "read" ? "You can read this " : "You can read and edit this "}${entry.folder ? "folder" : "page"}. Tell the owner who you are — your name is shown next to your changes.`,
+      fields: [{ name: "name", label: "Your name", value: preset, placeholder: "e.g. Neha", maxLength: 40 }],
+      okLabel: "Continue",
+      onSubmit: v => { if (!v.name) throw new UserError("Enter your name"); }
+    });
+    if (!r?.name) return false;
+    name = r.name;
+    lsSet(guestNameKey(guest.gid), name);
+    if (!lsGet("username")) { lsSet("username", name); renderUser(); }
+  }
+  logGuestUse(guest.gid, name);
+  return true;
+}
+async function logGuestUse(gid, name) {
+  try {
+    const log = await getJSON(GUESTS_LOG_KEY, {});
+    const map = log && typeof log === "object" && !Array.isArray(log) ? log : {};
+    const prev = map[gid];
+    if (prev && prev.name === name && Date.now() - Date.parse(prev.at || 0) < 60 * 60 * 1000) return;
+    map[gid] = { name, at: new Date().toISOString() };
+    await putDoc(GUESTS_LOG_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+/* Owner key (derived from the owner password) seals each guest password */
+const ownerKey = (password, rec) => deriveKey(password, b64ToBytes(rec.salt));
+async function sealGuestPassword(ownerK, guestPw) {
+  const out = { pw_o: await sealWith(ownerK, guestPw) };
+  try {
+    const t = await trustedRecovery();
+    if (t) {
+      const pub = await crypto.subtle.importKey("spki", b64ToBytes(t.rec.pub), RSA, false, ["encrypt"]);
+      out.pw_m = bytesToB64(new Uint8Array(await crypto.subtle.encrypt({ name: "RSA-OAEP" }, pub, te.encode(guestPw))));
+    }
+  } catch {}
+  return out;
+}
+/* After the owner password changes: re-seal every guest password with the new owner key.
+   getGuestPw(g) returns the guest's password (or null if it can't be recovered). */
+async function resealGuests(guests, newOwnerK, getGuestPw) {
+  const out = [];
+  for (const g of guests || []) {
+    const pw = await getGuestPw(g).catch(() => null);
+    out.push(pw ? { ...g, pw_o: await sealWith(newOwnerK, pw) } : { ...g, pw_o: null });
+  }
+  return out;
+}
+/* Owner changes their password: same content key, guests keep working */
+async function rewrapOwner(rec, oldPw, newPw, raw) {
+  const next = await rewrapLock(rec, newPw, raw);
+  if (rec.guests?.length) {
+    const oldK = await ownerKey(oldPw, rec), newK = await ownerKey(newPw, next);
+    next.guests = await resealGuests(rec.guests, newK, async g => g.pw_o ? openWith(oldK, g.pw_o) : null);
+  }
+  return next;
+}
+
+/* Admin dialog: list guests, change read / edit, add, remove */
+async function guestDialog(name) {
+  const entry = lockEntry(name);
+  if (!entry) return;
+  if (!ownsLock(entry.record) && keyCache.has(entry.record.id)) return toast(OWNER_ONLY, { type: "warn" });
+  if (!entry.record.wrap) return toast("This lock was made by an older version. Change its password once, then guests can be added.", { type: "warn", timeout: 6000 });
+  const auth = await passwordDialog(entry, {
+    title: "Owner password", ownerOnly: true, okLabel: "Continue",
+    message: `Enter the owner password for “${name}” to manage its guest passwords.`
+  });
+  if (!auth) return;
+  if (auth.recovered) return toast("Password reset. Open Guest passwords again with your new password.", { type: "info", timeout: 5000 });
+  const ownerPw = auth.password;
+  let raw = auth.raw;
+
+  const listEl = h("div", { class: "guest-list" });
+  const label = h("input", { class: "input", placeholder: "e.g. Neha, Office laptop", maxLength: 40, "aria-label": "Guest label" });
+  const access = h("select", { class: "input", "aria-label": "Access" },
+    h("option", { value: "edit" }, "Can read & edit"), h("option", { value: "read" }, "Read only"));
+  const gpw = h("input", { class: "input", type: "password", autocomplete: "off", placeholder: `Guest password (${PAGE_MIN}+ characters)` });
+  const gpw2 = h("input", { class: "input", type: "password", autocomplete: "off", placeholder: "Repeat guest password" });
+  const err = h("div", { class: "field-error hidden" });
+  const addBtn = h("button", { class: "btn primary", type: "submit" }, "＋ Add guest");
+  const form = h("form", { class: "form guest-add" },
+    h("h4", {}, "Add a guest password"),
+    h("div", { class: "guest-add-row" }, h("div", { class: "field" }, h("label", { class: "lbl" }, "Who is it for?"), label),
+      h("div", { class: "field" }, h("label", { class: "lbl" }, "Access"), access)),
+    h("div", { class: "field" }, pwWrap(gpw)), h("div", { class: "field" }, pwWrap(gpw2)), err,
+    h("div", { class: "modal-foot", style: "padding-top:4px" }, addBtn));
+  const body = h("div", {},
+    h("div", { class: "note" }, `Give each person their own guest password. Guests can open “${name}” but can't change or remove its password, manage guests, or rename, move or delete it. Removing a guest re-encrypts the ${entry.folder ? "folder" : "page"} so their password stops working.`),
+    listEl, form);
+  const m = openModal({ title: `👥 Guest passwords · ${name}`, body, size: "wide" });
+
+  const fresh = async () => {
+    const all = await getLocks();
+    const rec = all[name];
+    if (!rec) throw new UserError("This lock was removed by someone else");
+    return { all, rec };
+  };
+  async function render() {
+    let rec, log = {};
+    try { ({ rec } = await fresh()); log = (await getJSON(GUESTS_LOG_KEY, {})) || {}; } catch (ex) { listEl.replaceChildren(h("div", { class: "p-empty" }, errText(ex))); return; }
+    S.locks[name] = rec;
+    const guests = rec.guests || [];
+    if (!guests.length) { listEl.replaceChildren(h("div", { class: "p-empty" }, "No guest passwords yet.")); return; }
+    listEl.replaceChildren(...guests.map(g => {
+      const used = log[g.gid];
+      const sel = h("select", { class: "input sm", "aria-label": `Access for ${g.label}` },
+        h("option", { value: "edit", selected: g.access !== "read" }, "Can read & edit"),
+        h("option", { value: "read", selected: g.access === "read" }, "Read only"));
+      sel.onchange = () => setAccess(g.gid, sel.value);
+      return h("div", { class: "guest-row" },
+        h("div", { class: "guest-ico" }, "👤"),
+        h("div", { class: "guest-info" },
+          h("div", { class: "guest-name" }, g.label),
+          h("div", { class: "guest-sub" }, used ? `Used by ${used.name} · ${timeAgo(used.at)}` : "Not used yet",
+            g.pw_o ? "" : " · ⚠ password can't be re-issued")),
+        sel,
+        h("button", { class: "btn sm danger", onclick: () => removeGuest(g) }, "Remove"));
+    }));
+  }
+  async function setAccess(gid, value) {
+    try {
+      const { rec } = await fresh();
+      await saveLockRecord(rec.id, r => ({ ...r, guests: (r.guests || []).map(g => g.gid === gid ? { ...g, access: value } : g) }));
+      toast(value === "read" ? "Changed to read only" : "Changed to read & edit", { type: "success" });
+      renderAll();
+    } catch (ex) { toast(errText(ex), { type: "error" }); }
+    render();
+  }
+  form.addEventListener("input", () => err.classList.add("hidden"));
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    addBtn.disabled = true;
+    try {
+      const who = label.value.trim();
+      if (!who) throw new UserError("Say who this guest password is for");
+      if (gpw.value.length < PAGE_MIN) throw new UserError(`Use at least ${PAGE_MIN} characters`);
+      if (gpw.value !== gpw2.value) throw new UserError("The passwords don't match");
+      if (gpw.value === ownerPw) throw new UserError("Use a different password from your owner password");
+      await withBusy(`Adding guest “${who}”…`, async () => {
+        const { all, rec } = await fresh();
+        const oK = await ownerKey(ownerPw, rec);
+        if ((await openWith(oK, rec.wrap).catch(() => null)) !== raw) throw new UserError("The owner password was changed elsewhere. Close this and open it again.");
+        if (await openAsGuest(rec, gpw.value)) throw new UserError("Another guest already uses that password");
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const g = {
+          gid: randomHex(6), label: who, access: access.value,
+          salt: bytesToB64(salt), wrap: await sealWith(await deriveKey(gpw.value, salt), raw),
+          ...(await sealGuestPassword(oK, gpw.value)),
+          createdAt: new Date().toISOString(), by: userName()
+        };
+        all[name] = { ...rec, guests: [...(rec.guests || []), g] };
+        await putDoc(LOCKS_KEY, JSON.stringify(all));
+        S.locks = all;
+      });
+      toast(`Guest password added for “${who}”. Share it with them separately.`, { type: "success", timeout: 5000 });
+      label.value = gpw.value = gpw2.value = "";
+      render();
+    } catch (ex) {
+      err.textContent = errText(ex);
+      err.classList.remove("hidden");
+      shakeEl(m.card);
+    } finally { addBtn.disabled = false; }
+  });
+
+  /* Removing a guest re-keys the lock: new content key, every page re-encrypted,
+     owner and remaining guests re-wrapped, so the removed password stops working. */
+  async function removeGuest(g) {
+    const ok = await confirmDialog({
+      title: `Remove guest “${g.label}”?`,
+      message: `Their password stops working. “${name}” is re-encrypted with a new key, so anything they saved from before can't be opened again. Other guests keep their passwords.`,
+      okLabel: "Remove guest", danger: true
+    });
+    if (!ok) return;
+    try {
+      const { rec } = await fresh();
+      const oldK = await ownerKey(ownerPw, rec);
+      if ((await openWith(oldK, rec.wrap).catch(() => null)) !== raw) throw new UserError("The owner password was changed elsewhere. Close this and open it again.");
+      showBusy(`Removing guest “${g.label}”…`);
+      try {
+        const master = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+        const newRaw = bytesToB64(new Uint8Array(await crypto.subtle.exportKey("raw", master)));
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const next = { id: randomHex(8), salt: bytesToB64(salt), wrap: await sealWith(await deriveKey(ownerPw, salt), newRaw) };
+        const sealed = await sealToRecovery(newRaw).catch(() => null);
+        if (sealed) Object.assign(next, sealed);
+        const newK = await ownerKey(ownerPw, next);
+        const dropped = [];
+        next.guests = [];
+        for (const o of rec.guests || []) {
+          if (o.gid === g.gid) continue;
+          const pw = o.pw_o ? await openWith(oldK, o.pw_o).catch(() => null) : null;
+          if (!pw) { dropped.push(o.label); continue; }
+          const s = crypto.getRandomValues(new Uint8Array(16));
+          next.guests.push({ ...o, salt: bytesToB64(s), wrap: await sealWith(await deriveKey(pw, s), newRaw), ...(await sealGuestPassword(newK, pw)) });
+        }
+        rememberKey(next.id, master, newRaw, { role: "owner" });
+        // every page under this lock is re-encrypted from the old key to the new one
+        await commitTree(ctx => {
+          if (!lockOf(ctx.locks, name)) throw new UserError("This lock was removed by someone else");
+          ctx.locks[name] = next;
+        }, { busy: `Removing guest “${g.label}”…` });
+        forgetKey(rec.id);
+        raw = newRaw;
+        try {
+          const log = (await getJSON(GUESTS_LOG_KEY, {})) || {};
+          if (log[g.gid]) { delete log[g.gid]; await putDoc(GUESTS_LOG_KEY, JSON.stringify(log)); }
+        } catch {}
+        toast(`Removed “${g.label}”${dropped.length ? `. These guests need a new password: ${dropped.join(", ")}` : ""}`, { type: dropped.length ? "warn" : "success", timeout: 6000 });
+      } finally { hideBusy(); }
+      renderAll();
+      render();
+    } catch (ex) { toast(errText(ex), { type: "error" }); }
+  }
+  render();
 }
 
 /* Which locks guard a page */
@@ -767,7 +1065,7 @@ async function runLimited(items, limit, task, onDone) {
 
 /* Password prompt; "Forgot password?" resets it with the master recovery password.
    Resolves { raw, recovered? } on success or null if cancelled. */
-function passwordDialog(entry, { title, message, okLabel = "Unlock", danger = false, step } = {}) {
+function passwordDialog(entry, { title, message, okLabel = "Unlock", danger = false, step, ownerOnly = false } = {}) {
   const { name, folder, record } = entry;
   return new Promise(resolve => {
     let settled = false, switching = false;
@@ -796,13 +1094,21 @@ function passwordDialog(entry, { title, message, okLabel = "Unlock", danger = fa
       if (!pw.value) return;
       okBtn.disabled = true;
       try {
-        const res = await openWithPassword(record, pw.value);
-        rememberKey(record.id, res.key, res.raw);
+        const typed = pw.value;
+        const res = await openWithPassword(record, typed, { ownerOnly });
+        rememberKey(record.id, res.key, res.raw, res.role);
+        if (res.guest) {
+          switching = true;
+          m.close();
+          if (!(await ensureGuestName(entry, res.guest))) { forgetKey(record.id); finish(null); return; }
+          finish({ raw: res.raw, password: typed, role: res.role });
+          return;
+        }
         ensureMasterWrap(record, res.raw);         // quietly makes this lock resettable
-        finish({ raw: res.raw });                  // before close(): closing reports "cancelled"
+        finish({ raw: res.raw, password: typed, role: res.role });   // before close(): closing reports "cancelled"
         m.close();
       } catch {
-        err.textContent = "Wrong password. Try again.";
+        err.textContent = ownerOnly ? "That isn't the owner password." : "Wrong password. Try again.";
         err.classList.remove("hidden");
         shakeEl(m.card);
         pw.select();
@@ -835,7 +1141,7 @@ async function openChain(room) {
 }
 /* Deleting or unlocking protected content asks for its password again, even when open (as in app.js) */
 async function confirmPassword(entry, opts) {
-  const r = await passwordDialog(entry, opts);
+  const r = await passwordDialog(entry, { ...opts, ownerOnly: true });
   if (!r) throw new UserError("Password needed. Nothing was changed.");
   return r;
 }
@@ -1101,38 +1407,49 @@ function addDropTarget(el, folder) {
 
 function lockMenuItems(name) {
   const rec = lockOf(S.locks, name);
-  if (!rec) return [{ icon: "🔑", text: "Set password…", fn: () => setPassword(name) }];
+  const isF = !S.rooms.includes(name);
+  const manage = isF ? canManageFolder(name) : canManagePage(name);
+  if (!rec) return [{ icon: "🔑", text: "Set password…", disabled: !manage, fn: () => setPassword(name) }];
+  const role = roles.get(rec.id);
+  if (keyCache.has(rec.id) && role?.role === "guest") {
+    return [
+      { label: `Guest access · ${role.access === "read" ? "read only" : "can edit"}` },
+      { icon: "🔒", text: "Lock now", fn: () => lockNow(name) }
+    ];
+  }
   return [
     keyCache.has(rec.id) ? { icon: "🔒", text: "Lock now", fn: () => lockNow(name) } : { icon: "🔓", text: "Unlock…", fn: () => unlockItem(name) },
-    { icon: "🔑", text: "Change password…", fn: () => changePassword(name) },
-    { icon: "🚫", text: "Remove password…", fn: () => removePassword(name) }
+    { icon: "👥", text: "Guest passwords…", disabled: !manage, fn: () => guestDialog(name) },
+    { icon: "🔑", text: "Change password…", disabled: !manage, fn: () => changePassword(name) },
+    { icon: "🚫", text: "Remove password…", disabled: !manage, fn: () => removePassword(name) }
   ];
 }
 function pageMenu(name) {
   return [
     { icon: "↗", text: "Open", fn: () => openRoom(name) },
-    { icon: "✎", text: "Rename…", fn: () => renamePage(name) },
-    { icon: "📁", text: "Move to…", fn: () => moveDialog("page", name) },
+    { icon: "✎", text: "Rename…", disabled: !canManagePage(name), fn: () => renamePage(name) },
+    { icon: "📁", text: "Move to…", disabled: !canManagePage(name), fn: () => moveDialog("page", name) },
     { icon: "🔗", text: "Copy share link", fn: async () => { await copyText(shareUrl(name)); toast("Link copied", { type: "success" }); } },
-    { icon: "⏳", text: "Auto-clear…", fn: () => expiryDialog(name) },
+    { icon: "⏳", text: "Auto-clear…", disabled: !canManagePage(name), fn: () => expiryDialog(name) },
     { sep: true },
     ...lockMenuItems(name),
     { sep: true },
-    { icon: "🗑", text: "Delete page", danger: true, disabled: S.rooms.length <= 1, fn: () => deletePage(name) }
+    { icon: "🗑", text: "Delete page", danger: true, disabled: S.rooms.length <= 1 || !canManagePage(name), fn: () => deletePage(name) }
   ];
 }
 function folderMenu(name) {
   const closed = folderClosed(name);
+  const manage = canManageFolder(name);
   return [
-    { icon: "📄", text: "New page here", disabled: closed, fn: () => createItem("page", name) },
-    { icon: "📁", text: "New folder here", disabled: closed, fn: () => createItem("folder", name) },
+    { icon: "📄", text: "New page here", disabled: closed || !manage, fn: () => createItem("page", name) },
+    { icon: "📁", text: "New folder here", disabled: closed || !manage, fn: () => createItem("folder", name) },
     { sep: true },
-    { icon: "✎", text: "Rename…", fn: () => renameFolder(name) },
-    { icon: "↪", text: "Move to…", fn: () => moveDialog("folder", name) },
+    { icon: "✎", text: "Rename…", disabled: !manage, fn: () => renameFolder(name) },
+    { icon: "↪", text: "Move to…", disabled: !manage, fn: () => moveDialog("folder", name) },
     { sep: true },
     ...lockMenuItems(name),
     { sep: true },
-    { icon: "🗑", text: "Delete folder", danger: true, fn: () => deleteFolder(name) }
+    { icon: "🗑", text: "Delete folder", danger: true, disabled: !manage, fn: () => deleteFolder(name) }
   ];
 }
 
@@ -1172,6 +1489,8 @@ function updateBulkBar() {
 async function bulkMove() {
   const names = [...S.selected];
   if (!names.length) return;
+  const blocked = names.filter(n => !canManagePage(n));
+  if (blocked.length) return toast(`${OWNER_ONLY} (${blocked.join(", ")})`, { type: "warn", timeout: 6000 });
   // where the pages are now, e.g. "Work (2), Top level (1)"
   const from = new Map();
   for (const n of names) { const f = pathOfPage(n).at(-1) || ""; from.set(f, (from.get(f) || 0) + 1); }
@@ -1211,6 +1530,8 @@ async function bulkMove() {
 async function bulkDelete() {
   const names = [...S.selected];
   if (!names.length) return;
+  const blocked = names.filter(n => !canManagePage(n));
+  if (blocked.length) return toast(`${OWNER_ONLY} (${blocked.join(", ")})`, { type: "warn", timeout: 6000 });
   if (S.rooms.filter(r => !names.includes(r)).length < 1) return toast("You need to keep at least one page", { type: "warn" });
   const ok = await confirmDialog({
     title: `Delete ${names.length} page${names.length > 1 ? "s" : ""}?`,
@@ -1279,11 +1600,11 @@ async function setPassword(name) {
       ctx.locks[name] = record;
     }, { busy: `Setting the password for “${name}”…` });
     // Close it straight away, so it shows as locked now instead of only after a refresh
-    keyCache.delete(record.id);
+    forgetKey(record.id);
     afterLock();
     toast(`🔒 “${name}” is now password protected and locked${record.mwrap ? "" : " (no master reset)"}`, { type: "success" });
   } catch (ex) {
-    if (record) { keyCache.delete(record.id); rawCache.delete(record.id); }
+    if (record) forgetKey(record.id);
     toast(errText(ex), { type: "error" });
   } finally { hideBusy(); }
 }
@@ -1291,13 +1612,13 @@ async function setPassword(name) {
 async function changePassword(name) {
   const entry = lockEntry(name);
   if (!entry) return;
-  const cur = await passwordDialog(entry, { title: "Current password", message: `Enter the current password for “${name}”.`, okLabel: "Continue" });
+  const cur = await passwordDialog(entry, { title: "Current password", message: `Enter the current owner password for “${name}”.`, okLabel: "Continue", ownerOnly: true });
   if (!cur || cur.recovered) { renderAll(); return; }     // the master reset already asked for a new password
   const v = await formDialog({
     title: `New password for “${name}”`, fields: pwFields("New password"), okLabel: "Change password",
     onSubmit: async v => {
       checkPw(v);
-      if (entry.record.wrap) await saveLockRecord(entry.record.id, r => rewrapLock(r, v.pw, cur.raw));
+      if (entry.record.wrap) await saveLockRecord(entry.record.id, r => rewrapOwner(r, cur.password, v.pw, cur.raw));
     }
   });
   if (!v) return;
@@ -1318,7 +1639,7 @@ async function changePassword(name) {
 async function removePassword(name) {
   const entry = lockEntry(name);
   if (!entry) return;
-  if (!(await passwordDialog(entry, { title: "Current password", message: `Enter the current password for “${name}” to remove it.`, okLabel: "Continue" }))) return;
+  if (!(await passwordDialog(entry, { title: "Current password", message: `Enter the owner password for “${name}” to remove it. Its guest passwords stop working too.`, okLabel: "Continue", ownerOnly: true }))) return;
   const ok = await confirmDialog({
     title: `Remove the password from “${name}”?`,
     message: "Its text and images will be stored as plain text again, readable by anyone with the link.",
@@ -1328,7 +1649,7 @@ async function removePassword(name) {
   showBusy(`Removing the password from “${name}”…`);
   try {
     await commitTree(ctx => { delete ctx.locks[name]; }, { busy: `Removing the password from “${name}”…` });
-    keyCache.delete(entry.record.id);
+    forgetKey(entry.record.id);
     renderAll();
     toast("Password removed", { type: "success" });
   } catch (ex) { toast(errText(ex), { type: "error" }); }
@@ -1346,13 +1667,13 @@ async function lockNow(name) {
   const rec = lockOf(S.locks, name);
   if (!rec) return;
   if (isDirty()) await save({ silent: true });
-  keyCache.delete(rec.id);
+  forgetKey(rec.id);
   afterLock();
   toast(`🔒 “${name}” locked`);
 }
 async function lockEverything() {
   if (isDirty()) await save({ silent: true });
-  keyCache.clear();
+  keyCache.clear(); rawCache.clear(); roles.clear();
   afterLock();
   toast("🔒 Everything is locked again");
 }
@@ -1386,6 +1707,7 @@ async function createItem(kind, parent) {
     okLabel: "Create",
     onSubmit: async v => {
       if (v.parent && folderClosed(v.parent)) await ensureKey(lockEntry(v.parent));
+      if (v.parent) assertManageFolder(v.parent);
       await commitTree(ctx => {
         checkName(v.name, ctx);
         const target = v.parent ? findFolder(ctx.tree, v.parent)?.items : ctx.tree;
@@ -1414,6 +1736,7 @@ async function copyKey(from, to) {
 }
 
 async function renamePage(old) {
+  if (!canManagePage(old)) return toast(OWNER_ONLY, { type: "warn" });
   if (old === S.room && !(await leaveCurrent())) return;
   const r = await formDialog({
     title: "Rename page",
@@ -1446,6 +1769,7 @@ async function renamePage(old) {
 }
 
 async function renameFolder(old) {
+  if (!canManageFolder(old)) return toast(OWNER_ONLY, { type: "warn" });
   const r = await formDialog({
     title: "Rename folder",
     fields: [{ name: "name", label: "New name", value: old, maxLength: 40 }],
@@ -1472,6 +1796,8 @@ function folderContains(ancestor, name) {
 }
 /* Moving can put pages under a different lock; commitTree re-encrypts them (asking for passwords first) */
 async function moveItem({ type, name }, dest) {
+  if (type === "page" ? !canManagePage(name) : !canManageFolder(name)) throw new UserError(OWNER_ONLY);
+  if (dest && !canManageFolder(dest)) throw new UserError(OWNER_ONLY);
   if (type === "folder" && dest && (dest === name || folderContains(name, dest))) {
     throw new UserError("A folder can't be moved inside itself");
   }
@@ -1488,6 +1814,7 @@ async function moveItem({ type, name }, dest) {
   toast(`Moved “${name}” to ${dest ? `“${dest}”` : "top level"}`, { type: "success" });
 }
 async function moveDialog(type, name) {
+  if (type === "page" ? !canManagePage(name) : !canManageFolder(name)) return toast(OWNER_ONLY, { type: "warn" });
   const current = type === "page" ? pathOfPage(name).at(-1) || "" : (folderPath(name).at(-1) || "");
   const exclude = type === "folder" ? name : null;
   // the place it's already in isn't offered; it's shown as "Moving from" instead
@@ -1513,6 +1840,7 @@ async function confirmLocksFor(entries, what) {
 }
 
 async function deletePage(name) {
+  if (!canManagePage(name)) return toast(OWNER_ONLY, { type: "warn" });
   if (S.rooms.length <= 1) return toast("You can't delete the only page", { type: "warn" });
   const ok = await confirmDialog({
     title: `Delete “${name}”?`,
@@ -1541,6 +1869,7 @@ async function deletePage(name) {
 }
 
 async function deleteFolder(name) {
+  if (!canManageFolder(name)) return toast(OWNER_ONLY, { type: "warn" });
   const f = findFolder(S.layout, name);
   const n = f ? countPages(f.items) : 0;
   const parent = folderPath(name).at(-1);
@@ -1596,6 +1925,7 @@ async function sweepExpired() {
   renderTree(); renderPageHead();
 }
 async function expiryDialog(room = S.room) {
+  if (!canManagePage(room)) return toast(OWNER_ONLY, { type: "warn" });
   const exp = S.meta[room]?.expiresAt;
   await formDialog({
     title: `Auto-clear “${room}”`,
@@ -1737,7 +2067,7 @@ async function loadText(seq = S.seq) {
    SAVING
 ========================================================= */
 const isDirty = () => !!S.room && !S.loading && !S.locked && editor.value !== S.serverPlain;
-const canEdit = () => !!S.room && !S.loading && !S.locked;
+const canEdit = () => !!S.room && !S.loading && !S.locked && canWrite(S.room);
 
 async function save({ silent = false, force = false, reason = null } = {}) {
   clearTimeout(S.autosave); clearTimeout(S.retryTimer);
@@ -1765,11 +2095,11 @@ async function save({ silent = false, force = false, reason = null } = {}) {
     const raw = await encodeContent(recordFor(room), plain);
     await maybeSnapshot(room, reason);
     const replaced = S.remoteRaw ?? S.serverRaw;
-    const at = await putDoc(room, raw);
+    const at = await putDoc(room, raw, editorName(room));
     setOnline(true);
     S.recentOld = [...S.recentOld.filter(x => x.until > Date.now()), { raw: replaced, until: Date.now() + 60000 }];
     if (seq === S.seq) {
-      Object.assign(S, { serverRaw: raw, serverPlain: plain, serverBy: userName(), serverAt: at, remoteRaw: null, remotePlain: null, encrypted: isEnc(raw) });
+      Object.assign(S, { serverRaw: raw, serverPlain: plain, serverBy: editorName(room), serverAt: at, remoteRaw: null, remotePlain: null, encrypted: isEnc(raw) });
       clearBanner("conflict");
       if (editor.value === plain) clearDraft(room); else saveDraft();
       S.contentCache.delete(room);
@@ -1906,6 +2236,7 @@ async function openHistory() {
     pre.textContent = plain === null ? "🔒 This version is locked with a password that isn't open here." : (plain || "(empty page)");
     info.textContent = `${timeAgo(e.at)} by ${e.by || "Unknown"}`;
     restoreBtn.disabled = copyBtn.disabled = plain === null || S.locked || room !== S.room;
+    if (!canEdit()) restoreBtn.disabled = true;
   }
   copyBtn.onclick = async () => { if (chosen !== null) { await copyText(chosen); toast("Copied", { type: "success" }); } };
   restoreBtn.onclick = async () => {
@@ -2136,8 +2467,10 @@ $("unlockForm").addEventListener("submit", async e => {
   if (!entry || !pw) return;
   try {
     const res = await openWithPassword(entry.record, pw);
-    rememberKey(entry.record.id, res.key, res.raw);
-    ensureMasterWrap(entry.record, res.raw);
+    rememberKey(entry.record.id, res.key, res.raw, res.role);
+    if (res.guest) {
+      if (!(await ensureGuestName(entry, res.guest))) { forgetKey(entry.record.id); return; }
+    } else ensureMasterWrap(entry.record, res.raw);
     $("unlockInput").value = "";
     $("unlockError").classList.add("hidden");
     afterUnlock();
@@ -2156,6 +2489,18 @@ async function openLockDialog() {
   const room = S.room;
   const own = lockOf(S.locks, room);
   const folderLocks = chainFor(room).filter(e => e.folder);
+  const guestLocks = chainFor(room).filter(e => roles.get(e.record.id)?.role === "guest");
+  if (guestLocks.length) {
+    const acc = accessFor(room);
+    const gm = openModal({
+      title: `🔐 Passwords · ${room}`,
+      body: h("div", { class: "choice-list" },
+        h("div", { class: "note" }, `You opened this with a guest password (${acc === "read" ? "read only" : "can read and edit"}). Only the owner can change its password or guests.`),
+        ...chainFor(room).filter(e => keyCache.has(e.record.id)).map(e =>
+          h("button", { class: "choice", onclick: () => { gm.close(); lockNow(e.name); } },
+            h("span", { class: "c-ico" }, "🔒"), h("div", {}, h("strong", {}, `Lock ${e.folder ? "folder" : "page"} “${e.name}” now`), h("span", {}, "Close it on this device"))))) });
+    return;
+  }
   const parent = pathOfPage(room).at(-1);
   const choice = (ico, title, sub, fn, danger) =>
     h("button", { class: `choice ${danger ? "danger" : ""}`, onclick: () => { m.close(); fn(); } },
@@ -2167,6 +2512,7 @@ async function openLockDialog() {
   if (own) {
     items.push(
       choice("🔒", "Lock now", "Close it on this device until the password is entered again", () => lockNow(room)),
+      choice("👥", "Guest passwords", "Let others open it with their own password — read only or edit", () => guestDialog(room)),
       choice("🔑", "Change password", "Needs the current password (or the master password)", () => changePassword(room)),
       choice("🚫", "Remove password", "Store this page's text and images as plain text again", () => removePassword(room), true));
   } else {
@@ -2177,6 +2523,7 @@ async function openLockDialog() {
     }
   }
   for (const e of folderLocks) {
+    items.push(choice("👥", `Guest passwords for folder “${e.name}”`, "Read only or edit access, one password per person", () => guestDialog(e.name)));
     items.push(choice("🔒", `Lock folder “${e.name}” now`, "Close it on this device", () => lockNow(e.name)));
   }
   items.push(choice("🛡", "Master recovery password", "One password that can reset any forgotten password", () => masterDialog()));
@@ -2313,7 +2660,7 @@ async function readImages(room) {
 }
 async function writeImages(room, list) {
   const raw = await encodeContent(recordFor(room), JSON.stringify(list));
-  await putDoc("image_" + room, raw);
+  await putDoc("image_" + room, raw, editorName(room));
   return raw;
 }
 function setFiles(imgRaw, imgList, filRaw) {
@@ -2448,6 +2795,7 @@ function addFiles(list) {
   const room = S.room;
   return queueFiles(async () => {
     if (chainLocked(room)) return toast(IMG_LOCKED_MSG, { type: "warn" });
+    if (!canWrite(room)) return toast(READ_ONLY, { type: "warn" });
     const prot = isProtected(room);
     const tooBig = picked.filter(f => f.size > MAX_FILE_BYTES);
     if (tooBig.length) toast(`Skipped (over 2 MB): ${tooBig.map(f => f.name).join(", ")}`, { type: "warn", timeout: 6000 });
@@ -2488,6 +2836,7 @@ function addFiles(list) {
 }
 
 function removeImage(src) {
+  if (!canWrite(S.room)) return toast(READ_ONLY, { type: "warn" });
   const room = S.room;
   return queueFiles(async () => {
     S.filesGen++;
@@ -2518,6 +2867,7 @@ function restoreImage(room, src, idx) {
   });
 }
 function removeFile(id) {
+  if (!canWrite(S.room)) return toast(READ_ONLY, { type: "warn" });
   const room = S.room;
   return queueFiles(async () => {
     S.filesGen++;
@@ -2543,6 +2893,7 @@ function removeFile(id) {
   });
 }
 async function clearAllFiles() {
+  if (!canWrite(S.room)) return toast(READ_ONLY, { type: "warn" });
   if (S.imagesLocked) return toast(IMG_LOCKED_MSG, { type: "warn" });
   if (!S.images.length && !S.files.length) return toast("There are no images or files to clear");
   const ok = await confirmDialog({ title: "Remove all images and files?", message: `This removes ${S.images.length} image(s) and ${S.files.length} file(s) from “${S.room}” for everyone.`, okLabel: "Remove all", danger: true });
@@ -2638,6 +2989,10 @@ function renderPageHead() {
     const via = chainFor(room).map(e => e.folder ? `folder “${e.name}”` : "its own password").join(" + ");
     badges.push(h("span", { class: "badge enc", title: via ? `Protected by ${via}` : "Encrypted" }, S.locked ? "🔒 Locked" : "🔓 Protected"));
   }
+  const acc = room && !S.locked ? accessFor(room) : "owner";
+  if (acc === "read" || acc === "edit") {
+    badges.push(h("span", { class: "badge guest", title: "Opened with a guest password" }, acc === "read" ? "👤 Guest · read only" : "👤 Guest · can edit"));
+  }
   const exp = room && S.meta[room]?.expiresAt;
   if (exp) badges.push(h("span", { class: "badge exp", title: new Date(exp).toLocaleString() }, `⏳ Clears in ${timeLeft(exp)}`));
   $("badges").replaceChildren(...badges);
@@ -2656,6 +3011,10 @@ function updateViews() {
   $("copyBtn").classList.toggle("hidden", !textish);
   $("saveBtn").classList.toggle("hidden", !textish);
   $("copyBtn").disabled = S.locked;
+  const readOnly = !!S.room && !S.locked && accessFor(S.room) === "read";
+  editor.readOnly = readOnly;
+  $("viewFiles").classList.toggle("readonly", readOnly);
+  $("saveBtn").disabled = readOnly;
   const prot = !!S.room && isProtected(S.room);
   const lock = $("lockBtn");
   lock.classList.toggle("lock-on", prot);
@@ -2773,17 +3132,17 @@ async function reloadFromServer() {
 function moreMenu() {
   const files = S.mode === "files";
   showMenu($("moreBtn"), [
-    { icon: "✎", text: "Rename page…", fn: () => renamePage(S.room) },
-    { icon: "📁", text: "Move to folder…", fn: () => moveDialog("page", S.room) },
-    { icon: "⏳", text: S.meta[S.room]?.expiresAt ? `Auto-clear (in ${timeLeft(S.meta[S.room].expiresAt)})…` : "Auto-clear…", fn: () => expiryDialog(S.room) },
+    { icon: "✎", text: "Rename page…", disabled: !canManagePage(S.room), fn: () => renamePage(S.room) },
+    { icon: "📁", text: "Move to folder…", disabled: !canManagePage(S.room), fn: () => moveDialog("page", S.room) },
+    { icon: "⏳", text: S.meta[S.room]?.expiresAt ? `Auto-clear (in ${timeLeft(S.meta[S.room].expiresAt)})…` : "Auto-clear…", disabled: !canManagePage(S.room), fn: () => expiryDialog(S.room) },
     { sep: true },
     { icon: "⬇", text: "Download as .txt", disabled: S.locked || files, fn: downloadTxt },
     { icon: "⟳", text: "Reload from server", fn: reloadFromServer },
     { sep: true },
     files
-      ? { icon: "🧹", text: "Remove all images & files", danger: true, fn: clearAllFiles }
-      : { icon: "🧹", text: "Clear page text", danger: true, disabled: S.locked, fn: clearText },
-    { icon: "🗑", text: "Delete page", danger: true, disabled: S.rooms.length <= 1, fn: () => deletePage(S.room) }
+      ? { icon: "🧹", text: "Remove all images & files", danger: true, disabled: !canWrite(S.room), fn: clearAllFiles }
+      : { icon: "🧹", text: "Clear page text", danger: true, disabled: S.locked || !canWrite(S.room), fn: clearText },
+    { icon: "🗑", text: "Delete page", danger: true, disabled: S.rooms.length <= 1 || !canManagePage(S.room), fn: () => deletePage(S.room) }
   ]);
 }
 

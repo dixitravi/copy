@@ -277,6 +277,22 @@ kbd {
   background: var(--hover); color: var(--muted);
 }
 .badge.enc { background: rgba(34,197,94,.14); color: var(--success); }
+.badge.guest { background: rgba(63,167,255,.15); color: var(--accent-2); }
+/* Guest passwords dialog */
+.guest-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.guest-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); }
+.guest-ico { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: var(--accent-soft); flex: none; }
+.guest-info { flex: 1; min-width: 0; }
+.guest-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guest-sub { font-size: 12px; color: var(--muted); }
+.guest-row select.input { width: auto; height: 32px; font-size: 13px; }
+.guest-add { border-top: 1px solid var(--border); padding-top: 14px; }
+.guest-add h4 { margin: 0 0 10px; font-size: 13px; }
+.guest-add-row { display: grid; grid-template-columns: 1fr 180px; gap: 10px; }
+@media (max-width: 720px) { .guest-add-row { grid-template-columns: 1fr; } .guest-row { flex-wrap: wrap; } }
+/* Read-only guests: no adding or deleting images and files */
+.readonly .dropzone, .readonly .img-actions .del, .readonly .file-row .btn.ghost { display: none !important; }
+#editor[readonly] { cursor: default; }
 .badge.exp { background: var(--warn-soft); color: var(--warn); }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .seg {
