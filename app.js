@@ -764,7 +764,7 @@ function assertManagePage(room) { if (!canManagePage(room)) throw new UserError(
 function assertManageFolder(name) { if (!canManageFolder(name)) throw new UserError(OWNER_ONLY); }
 const canWrite = room => { const a = accessFor(room); return a === "owner" || a === "edit"; };
 
-/* Name shown next to a guest's edits, e.g. "Neha (guest)" */
+/* Name shown next to a guest's edits, e.g. "Emily (guest)" */
 const guestNameKey = gid => NS + "guest-name:" + gid;
 function editorName(room) {
   const g = room ? chainFor(room).map(e => roles.get(e.record.id)).find(r => r?.role === "guest") : null;
@@ -788,7 +788,7 @@ async function ensureGuestName(entry, guest) {
     const r = await formDialog({
       title: `👋 Opening “${entry.name}” as a guest`,
       note: `${guest.access === "read" ? "You can read this " : "You can read and edit this "}${entry.folder ? "folder" : "page"}. Tell the owner who you are — your name is shown next to your changes.`,
-      fields: [{ name: "name", label: "Your name", value: preset, placeholder: "e.g. Neha", maxLength: 40 }],
+      fields: [{ name: "name", label: "Your name", value: preset, placeholder: "e.g. Emily", maxLength: 40 }],
       okLabel: "Continue",
       onSubmit: v => { if (!v.name) throw new UserError("Enter your name"); }
     });
@@ -894,7 +894,7 @@ async function guestDialog(name) {
   let raw = auth.raw;
 
   const listEl = h("div", { class: "guest-list" });
-  const label = h("input", { class: "input", placeholder: "e.g. Neha, Office laptop", maxLength: 40, "aria-label": "Guest label" });
+  const label = h("input", { class: "input", placeholder: "e.g. Emily, Office laptop", maxLength: 40, "aria-label": "Guest label" });
   const access = h("select", { class: "input", "aria-label": "Access" },
     h("option", { value: "edit" }, "Can read & edit"), h("option", { value: "read" }, "Read only"));
   const gpw = h("input", { class: "input", type: "password", autocomplete: "off", placeholder: `Guest password (${PAGE_MIN}+ characters)` });
