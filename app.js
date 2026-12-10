@@ -2499,6 +2499,7 @@ function setEditorValueKeepCursor(v) {
   editor.value = v;
   editor.setSelectionRange(Math.min(a, v.length), Math.min(b, v.length));
   editor.scrollTop = scrollTop;
+  updateLivePreview(true);
 }
 
 async function refreshText() {
@@ -2819,13 +2820,15 @@ function renderPreview() {
     ? renderMarkdown(text)
     : `<div class="empty-hint"><div class="big">👁</div>Nothing to preview yet.<br>Write in Edit mode — <code>#</code> headings, <code>**bold**</code>, lists, tables and <code>\`\`\`</code> code blocks are supported.</div>`;
 }
-$("preview").addEventListener("click", async e => {
+async function onCodeCopy(e) {
   const btn = e.target.closest(".code-copy");
   if (!btn) return;
   await copyText(btn.closest(".code-block").querySelector("code").textContent);
   btn.textContent = "Copied ✓";
   setTimeout(() => (btn.textContent = "Copy"), 1500);
-});
+}
+$("preview").addEventListener("click", onCodeCopy);
+$("livePreview").addEventListener("click", onCodeCopy);
 
 /* =========================================================
    IMAGES & FILES
@@ -3245,6 +3248,7 @@ function setOnline(on) {
 }
 function renderAll() {
   renderPageHead(); updateViews(); updateCounts(); updateStatus();
+  updateFmtBar(); updateLivePreview(true);
   if (S.mode === "preview") renderPreview();
   renderTree();
 }
@@ -3271,6 +3275,7 @@ function onEditorInput() {
   markEditing();
   saveDraft();
   updateStatus(); updateCounts();
+  updateLivePreview();
   scheduleSave();
 }
 editor.addEventListener("input", onEditorInput);
@@ -3282,6 +3287,195 @@ editor.addEventListener("keydown", e => {
   }
   if (e.key === "Escape") { editor.dataset.tabout = "1"; setTimeout(() => delete editor.dataset.tabout, 2000); }
 });
+
+/* =========================================================
+   FORMATTING TOOLBAR
+   Buttons add (or remove) Markdown marks around the selection, so the text stays
+   plain and copyable; Preview and the side-by-side live preview show the result.
+   Changes go through execCommand("insertText"), so Ctrl+Z / Ctrl+Y keep working.
+========================================================= */
+const FMT = {
+  replace(start, end, text, selStart, selEnd) {
+    editor.focus();
+    editor.setSelectionRange(start, end);
+    if (!document.execCommand("insertText", false, text)) {      // fallback for browsers without it
+      editor.setRangeText(text, start, end, "end");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const a = selStart ?? start + text.length;
+    editor.setSelectionRange(a, selEnd ?? a);
+  },
+  /* Bold, italic, strikethrough, inline code: wrap the selection (or the word at the cursor); wrap again to undo */
+  wrap(mark, placeholder) {
+    if (!canEdit()) return;
+    const v = editor.value;
+    let s = editor.selectionStart, e = editor.selectionEnd;
+    if (s === e) {
+      const left = v.slice(0, s).match(/[\p{L}\p{N}_]+$/u)?.[0].length || 0;
+      const right = v.slice(e).match(/^[\p{L}\p{N}_]+/u)?.[0].length || 0;
+      s -= left; e += right;
+    }
+    const sel = v.slice(s, e), L = mark.length;
+    if (sel && v.slice(s - L, s) === mark && v.slice(e, e + L) === mark && !(mark === "*" && v[s - L - 1] === "*")) {
+      return FMT.replace(s - L, e + L, sel, s - L, e - L);
+    }
+    if (sel.length > 2 * L && sel.startsWith(mark) && sel.endsWith(mark)) {
+      const inner = sel.slice(L, -L);
+      return FMT.replace(s, e, inner, s, s + inner.length);
+    }
+    const text = sel || placeholder;
+    FMT.replace(s, e, mark + text + mark, s + L, s + L + text.length);
+  },
+  /* The whole lines the selection touches */
+  lines() {
+    const v = editor.value, s = editor.selectionStart, e = editor.selectionEnd;
+    const start = v.lastIndexOf("\n", s - 1) + 1;
+    let end = v.indexOf("\n", e > s && v[e - 1] === "\n" ? e - 1 : e);
+    if (end < 0) end = v.length;
+    return { start, end, lines: v.slice(start, end).split("\n") };
+  },
+  /* Headings, lists, checklist, quote: add the prefix to each selected line, or take it off if all have it */
+  prefix(kind, level = 1) {
+    if (!canEdit()) return;
+    const { start, end, lines } = FMT.lines();
+    const strip = l => l.replace(/^(\s*)(#{1,6}\s+|[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+[.)]\s+|>\s?)/, "$1");
+    const has = {
+      h: l => new RegExp(`^#{${level}}\\s`).test(l),
+      ul: l => /^\s*[-*+]\s+(?!\[[ xX]\])/.test(l),
+      ol: l => /^\s*\d+[.)]\s+/.test(l),
+      task: l => /^\s*[-*+]\s+\[[ xX]\]\s+/.test(l),
+      quote: l => /^\s*>/.test(l),
+      normal: () => false
+    }[kind];
+    const content = lines.filter(l => l.trim());
+    const allHave = content.length > 0 && content.every(has);
+    let n = 0;
+    const out = lines.map(l => {
+      if (!l.trim() && lines.length > 1) return l;
+      const base = strip(l);
+      if (allHave || kind === "normal") return base;
+      const indent = base.match(/^\s*/)[0];
+      n++;
+      const p = kind === "h" ? "#".repeat(level) + " " : kind === "ul" ? "- " : kind === "ol" ? `${n}. ` : kind === "task" ? "- [ ] " : "> ";
+      return indent + p + base.slice(indent.length);
+    }).join("\n");
+    if (lines.length === 1) FMT.replace(start, end, out);                        // cursor at the end of the line
+    else FMT.replace(start, end, out, start, start + out.length);              // keep the block selected
+  },
+  /* Insert a block (code, table, divider) on lines of its own */
+  block(text, cursorAt) {
+    if (!canEdit()) return;
+    const v = editor.value, s = editor.selectionStart, e = editor.selectionEnd;
+    const before = s === 0 ? "" : v[s - 1] !== "\n" ? "\n\n" : s > 1 && v[s - 2] !== "\n" ? "\n" : "";
+    const after = e >= v.length ? "\n" : v[e] !== "\n" ? "\n\n" : "\n";
+    FMT.replace(s, e, before + text + after, s + before.length + (cursorAt ?? text.length));
+  },
+  codeBlock() {
+    const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+    FMT.block("```\n" + sel + "\n```", 4 + sel.length);
+  },
+  async link() {
+    if (!canEdit()) return;
+    const s = editor.selectionStart, e = editor.selectionEnd, sel = editor.value.slice(s, e);
+    const isUrl = /^(https?:\/\/|mailto:)\S+$/i.test(sel);
+    const r = await formDialog({
+      title: "🔗 Insert link",
+      fields: [
+        { name: "text", label: "Text to show", value: isUrl ? "" : sel, placeholder: "e.g. Project plan" },
+        { name: "url", label: "Web address", value: isUrl ? sel : "https://", placeholder: "https://…", autofocus: !!sel && !isUrl }
+      ],
+      okLabel: "Insert link",
+      onSubmit: v => {
+        if (!/^(https?:\/\/|mailto:)\S+$/i.test(v.url) || v.url === "https://") throw new UserError("Enter a web address starting with https://");
+      }
+    });
+    if (!r) return;
+    const text = r.text || r.url;
+    FMT.replace(s, e, `[${text}](${r.url})`, s + 1, s + 1 + text.length);
+  },
+  table() { FMT.block("| Column 1 | Column 2 | Column 3 |\n|---|---|---|\n|  |  |  |\n|  |  |  |", 2); },
+  hr() { FMT.block("---"); }
+};
+
+function buildFmtBar() {
+  const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+  // mousedown is cancelled so clicking a button doesn't take the selection away from the editor
+  const B = (label, title, fn, cls = "", id = null) => h("button", {
+    class: `fmt-btn ${cls}`, type: "button", title, "aria-label": title, id,
+    onmousedown: e => e.preventDefault(), onclick: fn
+  }, label);
+  const sep = () => h("span", { class: "fmt-sep", "aria-hidden": "true" });
+  $("fmtBar").replaceChildren(
+    B("B", `Bold (${mod}+B)`, () => FMT.wrap("**", "bold text")),
+    B("I", `Italic (${mod}+I)`, () => FMT.wrap("*", "italic text"), "i"),
+    B("S", "Strikethrough", () => FMT.wrap("~~", "struck text"), "s"),
+    B("H ▾", "Heading", e => showMenu(e.currentTarget, [
+      { icon: "H1", text: "Big heading", fn: () => FMT.prefix("h", 1) },
+      { icon: "H2", text: "Medium heading", fn: () => FMT.prefix("h", 2) },
+      { icon: "H3", text: "Small heading", fn: () => FMT.prefix("h", 3) },
+      { icon: "¶", text: "Normal text", fn: () => FMT.prefix("normal") }
+    ])),
+    sep(),
+    B("• List", "Bulleted list", () => FMT.prefix("ul")),
+    B("1. List", "Numbered list", () => FMT.prefix("ol")),
+    B("☑ Task", "Checklist", () => FMT.prefix("task")),
+    B("❝", "Quote", () => FMT.prefix("quote")),
+    sep(),
+    B("</>", "Inline code", () => FMT.wrap("`", "code"), "code"),
+    B("{ }", "Code block", () => FMT.codeBlock(), "code"),
+    B("🔗", "Link", () => FMT.link()),
+    B("▦", "Table", () => FMT.table()),
+    B("―", "Divider line", () => FMT.hr()),
+    h("span", { class: "fmt-grow" }),
+    B("◫ Preview", "Show a live preview next to the editor", () => setSplit(!splitOn()), "", "fmtSplit")
+  );
+}
+/* Formatting buttons are off when the page can't be edited (locked, read-only guest) */
+function updateFmtBar() {
+  const off = !canEdit();
+  $("fmtBar").querySelectorAll(".fmt-btn:not(#fmtSplit)").forEach(b => { b.disabled = off; });
+}
+
+/* Side-by-side live preview (remembered on this device; desktop and tablet widths only) */
+const splitOn = () => lsGet(NS + "split") === "1";
+function applySplit() {
+  const on = splitOn();
+  $("editSplit").classList.toggle("split", on);
+  $("livePreview").classList.toggle("hidden", !on);
+  $("fmtSplit").setAttribute("aria-pressed", String(on));
+}
+function setSplit(on) {
+  lsSet(NS + "split", on ? "1" : "0");
+  applySplit();
+  updateLivePreview(true);
+  editor.focus();
+}
+let liveTimer = null;
+function updateLivePreview(now) {
+  if (!splitOn()) return;
+  clearTimeout(liveTimer);
+  const run = () => {
+    const t = editor.value;
+    $("livePreview").innerHTML = S.locked ? ""
+      : t.trim() ? renderMarkdown(t)
+      : `<div class="empty-hint">The styled text appears here as you type.</div>`;
+  };
+  if (now) run(); else liveTimer = setTimeout(run, 120);
+}
+// keep the live preview roughly at the same place as the editor
+editor.addEventListener("scroll", () => {
+  if (!splitOn()) return;
+  const lp = $("livePreview"), max = editor.scrollHeight - editor.clientHeight;
+  lp.scrollTop = max > 0 ? (editor.scrollTop / max) * (lp.scrollHeight - lp.clientHeight) : 0;
+});
+// Ctrl/⌘+B and Ctrl/⌘+I while typing
+editor.addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+  if (e.code === "KeyB") { e.preventDefault(); FMT.wrap("**", "bold text"); }
+  else if (e.code === "KeyI") { e.preventDefault(); FMT.wrap("*", "italic text"); }
+});
+buildFmtBar();
+applySplit();
 
 async function copyAll() {
   if (S.locked) return;
@@ -3509,7 +3703,7 @@ function openPalette() {
 function openShortcuts() {
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
   const rows = [
-    ["Search pages, text & commands", `${mod} K`], ["Save now", `${mod} S`], ["New page", "Alt N"],
+    ["Search pages, text & commands", `${mod} K`], ["Save now", `${mod} S`], ["Bold / italic", `${mod} B · ${mod} I`], ["New page", "Alt N"],
     ["Edit / Preview / Files", "Alt 1 · 2 · 3"], ["Insert 2 spaces in the editor", "Tab"],
     ["Leave the editor with the keyboard", "Esc, then Tab"], ["Paste an image into Files", `${mod} V`],
     ["Previous / next image in viewer", "← →"], ["Close dialogs and menus", "Esc"], ["Show this list", "?"]

@@ -11,7 +11,7 @@
   document.documentElement.dataset.font = localStorage.getItem("sp-font") === "sans" ? "sans" : "mono";
 </script>
 <!-- ?v= makes browsers fetch the new files after each update; change it whenever app.js or styles.css change -->
-<link rel="stylesheet" href="styles.css?v=20261211-1" />
+<link rel="stylesheet" href="styles.css?v=20261211-2" />
 </head>
 <body>
 <div class="app">
@@ -98,8 +98,12 @@
 
       <section class="content" id="content">
         <div class="view" id="viewText">
-          <textarea id="editor" spellcheck="false" aria-label="Page text"
-            placeholder="Paste or type here…  Markdown works in Preview. Paste an image to add it to Files."></textarea>
+          <div class="fmt-bar" id="fmtBar" role="toolbar" aria-label="Text formatting"></div>
+          <div class="edit-split" id="editSplit">
+            <textarea id="editor" spellcheck="false" aria-label="Page text"
+              placeholder="Paste or type here…  Use the toolbar above to add bold, headings, lists and more. Paste an image to add it to Files."></textarea>
+            <article class="md live-preview hidden" id="livePreview" aria-label="Live preview"></article>
+          </div>
         </div>
         <div class="view hidden" id="viewPreview"><article class="md" id="preview"></article></div>
         <div class="view hidden" id="viewFiles">
@@ -166,6 +170,6 @@
 <div class="toasts" id="toasts" aria-live="polite"></div>
 <div class="menu hidden" id="menu" role="menu"></div>
 
-<script src="app.js?v=20261211-1"></script>
+<script src="app.js?v=20261211-2"></script>
 </body>
 </html>
